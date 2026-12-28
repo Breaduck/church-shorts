@@ -754,6 +754,42 @@ def refine_titles(
     return replaced
 
 
+_TITLE_BOUND_NOUNS = {"때", "것", "수", "줄", "뿐", "채", "듯", "만큼", "가지", "이유", "방법"}
+TITLE_BREAK_MIN_CHARS = 14   # 공백 뺀 글자 수가 이 이상이면 두 줄로 나눈다(그보다 짧으면 한 줄이 더 크고 또렷하다)
+
+
+def balance_title_lines(title: str) -> str:
+    """줄바꿈 없는 긴 제목을 뜻이 끊기지 않는 자리에서 두 줄로 나눈다(이미 줄바꿈이 있으면 그대로).
+
+    실측(2026-12-29): 줄바꿈 없는 제목은 렌더러가 폭이 찰 때 기계적으로 접어
+    "이 정도야 뭐, 그 / 말이 위험합니다"처럼 관형어 '그'가 윗줄 끝에 매달렸다.
+    고르는 기준: 두 줄 길이가 비슷할수록, 쉼표·물음표 뒤일수록 좋고, 한 글자 낱말이 줄 끝에 남으면 나쁘다."""
+    t = " ".join((title or "").split())
+    if "\n" in (title or "") or len(t.replace(" ", "")) < TITLE_BREAK_MIN_CHARS or " " not in t:
+        return title
+    words = t.split(" ")
+    best, best_score = None, None
+    for i in range(1, len(words)):
+        left, right = " ".join(words[:i]), " ".join(words[i:])
+        nl, nr = len(left.replace(" ", "")), len(right.replace(" ", ""))
+        score = abs(nl - nr)
+        if left.endswith((",", "?", "!", "…")):
+            score -= 3
+        if len(words[i - 1].strip("'\"‘’“”,")) <= 1:   # '그', '이', '한' 같은 낱말이 윗줄 끝에 매달림
+            score += 5
+        if len(words[i].strip("'\"‘’“”,")) <= 1 and i == len(words) - 1:   # 아랫줄이 한 글자
+            score += 5
+        if words[i - 1].strip(",") in ("때", "때는", "때마다", "때도") or words[i - 1].endswith(("면", "는데", "다가", "보다")):
+            score -= 4   # '~할 때 / ~', '~하다가 / ~' — 절이 끝나는 자리
+        if sum(left.count(q) for q in "'\"‘’“”") % 2 == 1:   # 따옴표 안에서 끊김
+            score += 8
+        if words[i].strip("'\"‘’“”,?!") in _TITLE_BOUND_NOUNS:   # '부러워질 / 때'처럼 의존명사가 아랫줄 머리로
+            score += 6
+        if best_score is None or score < best_score:
+            best, best_score = (left, right), score
+    return best[0] + "\n" + best[1] if best else title
+
+
 CLAUDE_SYSTEM_PROMPT = "너는 교회 쇼츠 편집 전문가다. 지시받은 형식대로만 출력한다."
 
 

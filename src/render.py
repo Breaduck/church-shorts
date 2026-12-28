@@ -1046,6 +1046,8 @@ def _render_clip(
     render_cfg = _effective_render_cfg(clip, render_cfg)
 
     silences: list[tuple[float, float]] = []
+    keep_gap = 0.15
+    tighten = render_cfg.get("tighten_pauses") or {}
     if render_cfg.get("remove_silence", True):
         silences = _detect_silences(
             video_path,
@@ -1054,9 +1056,19 @@ def _render_clip(
             render_cfg.get("silence_threshold_db", -35),
             render_cfg.get("silence_min_duration_sec", 0.6),
         )
+    elif tighten.get("enabled") and getattr(clip, "clip_type", "sermon") != "praise":
+        # 쉼 조이기(2026-12-29): 긴 쉼만 골라 keep_sec만 남기고 줄인다. 강조 호흡(1초 안팎)은 그대로 둔다.
+        # 실측: 우리 클립은 1초+ 쉼이 클립마다 1~7곳(최장 3.4초)이고 말 밀도가 초당 3.3~4.2자,
+        # 좋아요 1만+ 설교 쇼츠 58개는 중앙값 6.2자·2.5초+ 쉼 없음 46/58.
+        keep_gap = float(tighten.get("keep_sec", 0.5))
+        silences = _detect_silences(
+            video_path, clip.start, clip.end,
+            render_cfg.get("silence_threshold_db", -35),
+            float(tighten.get("min_pause_sec", 1.0)),
+        )
     # 자막 생성보다 먼저 계산해야 한다: 무음 제거로 영상 타임라인이 압축되는데,
     # 자막 타임스탬프도 똑같이 압축해서 리매핑하지 않으면 뒤로 갈수록 자막이 밀린다.
-    silence_keep = _build_keep_segments(duration, silences) if silences else None
+    silence_keep = _build_keep_segments(duration, silences, keep_gap) if silences else None
     # 확인 팝업에서 분할·삭제한 구간(keep_ranges)이 있으면 무음 제거와 합쳐 최종 남길 구간을 만든다.
     keep_segments = _combine_keep(
         duration, clip.start, getattr(clip, "keep_ranges", None) or None, silence_keep

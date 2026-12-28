@@ -887,6 +887,40 @@ def _snap_word_starts_to_voice(
     return out
 
 
+def _pull_words_out_of_pause_cuts(words: list, keep_segments, voice_silences) -> list:
+    """쉼 조이기(render.tighten_pauses)로 들어낸 '쉼' 위에 걸친 단어를 말이 실제로 있는 쪽으로 옮긴다.
+
+    점프컷(문장을 들어낸 자리)과 달리 쉼을 줄인 자리에는 들어낸 말이 없다. 그런데 whisper는 쉼을 옆 단어의
+    길이에 흡수하므로(단어 시작이 쉼 머리에 놓임) 그 단어가 '들어낸 곳의 단어'로 판정돼 자막에서 빠졌다
+    (실측 2026-12-29 CY3XYY7Dj-U: "입학이 취소됐어요"·"섰을"·"너 (누구냐)"·"어떻게"가 화면에서 실종).
+    들어낸 틈이 실제 무음(voice_silences)에 덮여 있을 때만 손댄다 — 점프컷 틈은 그대로 둔다."""
+    if not keep_segments or len(keep_segments) < 2 or not voice_silences:
+        return words
+    gaps = []
+    for (_, g0), (g1, _) in zip(keep_segments, keep_segments[1:]):
+        if g1 - g0 < 0.2:
+            continue
+        if any(s <= g0 + 0.05 and e >= g1 - 0.05 for s, e in voice_silences):
+            gaps.append((g0, g1))
+    if not gaps:
+        return words
+    out = []
+    for w in words:
+        st, en = w.start, w.end
+        for g0, g1 in gaps:
+            if en <= g0 or st >= g1:
+                continue
+            before, after = max(0.0, g0 - st), max(0.0, en - g1)
+            if after >= before:      # 쉼을 앞에 흡수한 단어: 쉼이 끝난 뒤가 실제 발화
+                st = g1
+                en = max(en, st + 0.15)
+            else:                    # 쉼을 뒤에 흡수한 단어: 쉼 시작 전에 끝난다
+                en = g0
+                st = min(st, en - 0.15)
+        out.append(Word(start=st, end=en, text=w.text))
+    return out
+
+
 def _in_keep(start: float, end: float, keep_segments: list[tuple[float, float]]) -> tuple[float, float] | None:
     """[start,end]가 절반 이상 걸친 '남기는 구간'을 돌려준다. 점프컷으로 들어낸 곳에 있으면 None.
     (2026-09-27 실신고 "중간에 자른 부분인데 자막은 그대로 다 나와 있다" — 들어낸 문장의 자막은
@@ -1495,6 +1529,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if voice_silences and not keep_segments:
         rel_words = _snap_word_starts_to_voice(rel_words, voice_silences)
     if keep_segments:
+        rel_words = _pull_words_out_of_pause_cuts(rel_words, keep_segments, voice_silences)
         # 점프컷으로 들어낸 문장의 단어는 버린다(리매핑하면 경계에 몰려 번쩍 뜬다).
         rel_words = [w for w in rel_words if _in_keep(w.start, w.end, keep_segments) is not None]
     # 자막은 화면에 무조건 1줄: 사용 가능한 폭(픽셀)을 폰트 크기로 나눈 전각 단위 폭을

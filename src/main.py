@@ -1846,6 +1846,9 @@ def analyze(
         # 아래에 있던 73점 실화 클립은 1,119회였다 — 채널 전체로도 59점 이상 7개는 741~1,185회, 45점 이하 3개는
         # 154~584회로 갈렸다. '나열 교훈' 배지는 그대로라 찾기는 쉽다.
         apply_default_sermon_speed(clips, cfg, segments=transcript.segments)
+        from src.highlights import balance_title_lines
+        for _c in clips:   # 긴 제목은 뜻이 안 끊기는 자리에서 두 줄로(렌더러의 기계적 줄바꿈 방지)
+            _c.title = balance_title_lines(_c.title)
         _replace_clips_json(video_dir, clips)
         sp.finish(f"완료: {len(clips)}개 후보 선정")
         return video_dir, clips
@@ -2073,7 +2076,149 @@ def retime_stretched_words(segs: list, base_segments: list, min_dur: float = 2.5
             if cand:
                 w.start = round(max(cand), 3)
                 n += 1
+    # 같은 자리(정밀 전사 직후, 렌더·팝업·초안 3곳 공통)에서 자동자막과 어긋난 단어도 바로잡는다.
+    n += reconcile_precise_with_base(segs, base_segments)
     return n
+
+
+def reconcile_precise_with_base(segs: list, base_segments: list) -> int:
+    """정밀 전사(whisper)가 자동자막과 어긋난 두 가지를 자동자막 기준으로 고친다(제자리 수정). 고친 단어 수 반환.
+
+    실측(2026-12-29, CY3XYY7Dj-U 4번 '사람들이 사나워요'): 여유 메모리 1GB에서 받아쓴 결과가
+      - "못하는 시대인지 몰라요"를 실제(814~816초)보다 12초 앞(802초)에 놓았고,
+      - 그 자리의 실제 말 "억제하지 못해 분노 조절 장애가 있는"(2.7초)과 "얼마나 사람들이 참지"는 통째로 빠졌다.
+    기존 구멍 복구는 5초 이상만 잡아(_precise_hole_spans) 둘 다 그대로 통과했고, 화면에는
+    "작은 / 마찰에도 분노를 못하는 / 시대인지 몰라요"처럼 말과 다른 자막이 떴다.
+
+    (1) 옮기기: 정밀 단어와 같은 글자의 자동자막 단어가 ±NEAR초 안에는 없고 클립의 다른 곳에만 있으면
+        '엉뚱한 시각에 놓인 단어'다. 그런 단어가 2개 이상 이어지면 자동자막에서 같은 순서로 나오는 자리의 시각으로 옮긴다.
+    (2) 메우기: 정밀 단어 사이 GAP초 이상 빈 자리에 자동자막 단어가 2개 이상 있으면 그 단어들을 끼워 넣는다
+        (자동자막은 구두점이 없고 오탈자가 있지만, 자막 교정 패스가 뒤에서 다듬는다 — 말이 통째로 빠지는 것보다 낫다).
+    정밀 결과가 멀쩡한 클립에서는 아무것도 바뀌지 않는다."""
+    NEAR, GAP, MAX_GAP = 3.0, 2.0, 12.0
+    _FILLERS = {"예", "네", "어", "에", "음", "아", "응", "그", "뭐", "막", "자", "아이고", "아멘", "또", "이"}
+    from src.transcribe import Segment, Word
+
+    def norm(t: str) -> str:
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", t or "")
+
+    words = [w for s in (segs or []) for w in (getattr(s, "words", None) or [])]
+    base = [b for s in (base_segments or []) for b in (getattr(s, "words", None) or [])
+            if norm(b.text) and not b.text.strip().startswith("[")]
+    if len(words) < 3 or len(base) < 3:
+        return 0
+    lo, hi = min(w.start for w in words) - 1.0, max(w.end for w in words) + 1.0
+    base = sorted((b for b in base if lo <= b.start <= hi), key=lambda b: b.start)
+    if not base:
+        return 0
+    base_keys = [norm(b.text) for b in base]
+    changed = 0
+
+    # (1) 엉뚱한 시각에 놓인 연속 단어를 자동자막의 같은 순서 자리로 옮긴다.
+    def _misplaced(w) -> bool:
+        key = norm(w.text)
+        if not key:
+            return False
+        same = [b.start for b, k in zip(base, base_keys) if k == key]
+        return bool(same) and min(abs(t - w.start) for t in same) > NEAR
+
+    order = sorted(words, key=lambda w: w.start)
+    i = 0
+    while i < len(order):
+        if not _misplaced(order[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(order) and _misplaced(order[j + 1]) and order[j + 1].start - order[j].end < 1.5:
+            j += 1
+        run = order[i:j + 1]
+        if len(run) >= 2:
+            keys = [norm(w.text) for w in run]
+            for p in range(len(base) - len(run) + 1):
+                if base_keys[p:p + len(run)] == keys and base[p + len(run) - 1].start - base[p].start < 8.0:
+                    for w, b in zip(run, base[p:p + len(run)]):
+                        dur = min(max(0.15, w.end - w.start), 1.2)
+                        w.start, w.end = round(b.start, 3), round(b.start + dur, 3)
+                    changed += len(run)
+                    break
+        i = j + 1
+
+    # (2) 빈 자리 메우기: 옮긴 뒤의 단어 순서로 다시 본다.
+    def _base_index(w):
+        key, best = norm(w.text), None
+        for k, (x, xk) in enumerate(zip(base, base_keys)):
+            if xk == key and abs(x.start - w.start) <= NEAR and (best is None or abs(x.start - w.start) < abs(base[best].start - w.start)):
+                best = k
+        return best
+
+    order = sorted(words, key=lambda w: w.start)
+    fills: list = []
+    for a, b in zip(order, order[1:]):
+        g0, g1 = a.end, b.start
+        if g1 - a.start > MAX_GAP:   # 점프컷 조각 사이(일부러 안 받아쓴 구간)는 구멍이 아니다
+            continue
+        # 빈 자리의 말 = 자동자막에서 '앞 단어의 짝'과 '뒤 단어의 짝' 사이에 있는 단어들. 양옆 짝이 모두 잡히면
+        # 그 사이 단어는 정밀 전사가 빠뜨린 말이 확실하므로 1초 간격부터 메운다(실측: '자'(1.5초로 늘어남)와
+        # '시험을' 사이의 "입학이 취소됐어요" — 그 클립의 핵심 문장이 자막에서 빠졌다). 짝을 못 찾으면 시각 창으로만
+        # 고르되 2초 이상 빈 자리로 한정한다.
+        ia, ib = _base_index(a), _base_index(b)
+        spread = False
+        if ia is not None and ib is not None and ib > ia + 2 and b.start - a.start >= 1.3:
+            inside = base[ia + 1:ib]
+            spread = True
+        else:
+            if b.start - a.start < GAP or g1 - g0 < 0.8:   # 늘어난 단어(a.end가 부풀려진 경우)도 시작 간격으로 잡는다
+                g0 = min(g0, a.start + 1.2)
+                if g1 - g0 < GAP:
+                    continue
+            inside = [x for x in base if g0 + 0.3 <= x.start <= g1 - 0.3]
+            edge = {norm(a.text), norm(b.text)}
+            while inside and norm(inside[0].text) in edge:
+                inside = inside[1:]
+            while inside and norm(inside[-1].text) in edge:
+                inside = inside[:-1]
+        # 추임새와, 뒤 단어 시각을 넘어가는 단어는 넣지 않는다(순서가 뒤집혀 "사나운 예? 거예요"가 됐다).
+        inside = [x for x in inside if norm(x.text) not in _FILLERS and ">" not in x.text
+                  and (spread or x.start < b.start - 0.1)]
+        if len(inside) < 2 or sum(len(norm(x.text)) for x in inside) < 5:
+            continue
+        # 같은 낱말이 가까이 두 번 나오면('얼마나 하고 얼마나 봉사했고') 짝을 잘못 잡아 이미 받아쓴 말을 또 넣는다
+        # (실측: "헌금을 얼마나 하고 / 얼마나 하고"). 넣으려는 말의 절반 이상이 주변 정밀 단어에 이미 있으면 건너뛴다.
+        near_keys = {norm(w.text) for w in order if abs(w.start - a.start) < 4.0}
+        if sum(1 for x in inside if norm(x.text) in near_keys) * 2 >= len(inside):
+            continue
+        if spread:
+            # 정밀 전사의 시각이 이 근처에서 통째로 밀려 있을 수 있어(실측 1.5초) 자동자막 시각을 그대로 쓰면
+            # 순서가 뒤집힌다 — 앞뒤 정밀 단어 사이에 순서대로 고르게 놓는다.
+            t0 = min(a.end, a.start + 0.6)
+            if b.start - t0 < 0.2 * len(inside):
+                t0 = a.start + 0.2
+            a.end = round(max(a.start + 0.1, t0), 3)
+            slot = max(0.05, (b.start - t0) / len(inside))
+            for k, x in enumerate(inside):
+                fills.append(Word(start=round(t0 + k * slot, 3), end=round(t0 + (k + 1) * slot, 3), text=x.text))
+        else:
+            if a.end > inside[0].start:      # 늘어난 앞 단어의 끝을 채운 말 앞으로 당긴다
+                a.end = round(max(a.start + 0.15, inside[0].start - 0.05), 3)
+            for k, x in enumerate(inside):
+                nxt = inside[k + 1].start if k + 1 < len(inside) else g1
+                fills.append(Word(start=round(x.start, 3), end=round(min(nxt, x.start + 1.2), 3), text=x.text))
+        changed += len(inside)
+    if not changed:
+        return 0
+
+    # 단어를 시간 순으로 다시 세우고, 원래 문장 끝(구두점)과 긴 쉼에서 문장을 나눈다.
+    allw = sorted(words + fills, key=lambda w: w.start)
+    rebuilt, cur = [], []
+    for k, w in enumerate(allw):
+        cur.append(w)
+        last = k == len(allw) - 1
+        if last or w.text.strip().endswith((".", "?", "!")) or allw[k + 1].start - w.end > 1.5:
+            rebuilt.append(Segment(start=cur[0].start, end=cur[-1].end,
+                                   text=" " + " ".join(x.text.strip() for x in cur), words=cur))
+            cur = []
+    segs[:] = rebuilt
+    return changed
 
 
 def _low_mem_note() -> str:
