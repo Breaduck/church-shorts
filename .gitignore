@@ -52,3 +52,5 @@ config.local.yaml
 feedback.json
 uploads.json
 channel_shorts.json
+# 매주 자동 쇼츠(scripts/weekly_shorts.py)가 어디까지 처리했는지 — PC마다 다른 로컬 상태
+weekly_state.json

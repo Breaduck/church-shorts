@@ -1,4 +1,4 @@
-
+﻿
 <!doctype html>
 <html lang="ko">
 <head>
@@ -110,6 +110,27 @@ __BASE_STYLE__
   .dropzone-icon { width: 67px; height: 67px; font-size: 28px; margin-bottom: 15px; }
   .dropzone-text { font-size: 17px; }
   .dropzone-file { font-size: 16px; }
+  /* 이전 프로젝트 목록 — output/ 폴더에 남아 있는 지난 작업을 다시 연다 */
+  .projects { margin-top: 16px; }
+  .projects-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+  .projects-head h2 { font-size: 17px; font-weight: 650; letter-spacing: -0.02em; margin: 0; }
+  .projects-count { font-size: 13px; color: var(--text-muted); }
+  .project-list { display: flex; flex-direction: column; gap: 8px; }
+  .project-row {
+    display: flex; align-items: center; gap: 12px; padding: 13px 18px; border-radius: 999px;
+    background: #fff; color: var(--text); text-decoration: none;
+    box-shadow: 0 1px 4px rgba(15,23,42,.06), 0 6px 18px rgba(15,23,42,.07);
+    transition: box-shadow .15s, transform .1s;
+  }
+  .project-row:hover { box-shadow: 0 3px 10px rgba(15,23,42,.10), 0 12px 30px rgba(15,23,42,.12); }
+  .project-row:active { transform: scale(0.99); }
+  .project-kind { flex: 0 0 auto; font-size: 12px; font-weight: 700; color: var(--accent); }
+  .project-title { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .project-meta { flex: 0 0 auto; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+  .project-more { display: none; }
+  .project-list.all .project-more { display: flex; }
+  @media (max-width: 560px) { .project-meta { display: none; } }
   /* Claude API 키 입력(고급 옵션) — 흰 pill 버튼 + 그림자 */
   .key-row { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
   .key-row input { flex: 1 1 auto; min-width: 0; }
@@ -163,6 +184,26 @@ __BASE_STYLE__
     </form>
   </div>
   <div class="status-box" id="status" style="display:none"></div>
+  {% if projects %}
+  <div class="card projects">
+    <div class="projects-head">
+      <h2>이전 프로젝트</h2>
+      <span class="projects-count">{{ projects|length }}개</span>
+    </div>
+    <div class="project-list" id="projectList">
+      {% for p in projects %}
+      <a class="project-row{% if loop.index > 8 %} project-more{% endif %}" href="/video/{{ p.id }}">
+        <span class="project-kind">{{ p.kind }}</span>
+        <span class="project-title">{{ p.title }}</span>
+        <span class="project-meta">{% if p.weekly %}자동 · {% endif %}후보 {{ p.clips }} · 쇼츠 {{ p.rendered }}개 · {{ p.date }}</span>
+      </a>
+      {% endfor %}
+    </div>
+    {% if projects|length > 8 %}
+    <button type="button" class="key-btn" id="projectsMore" style="margin-top:14px">전체 보기</button>
+    {% endif %}
+  </div>
+  {% endif %}
 </div>
 <script>
 const f = document.getElementById('f');
@@ -290,6 +331,14 @@ f.addEventListener('submit', async (e) => {
     submitBtn.disabled = false;
   }
 });
+</script>
+<script>
+(function () {
+  const more = document.getElementById('projectsMore');
+  if (more) more.addEventListener('click', () => {
+    document.getElementById('projectList').classList.add('all'); more.remove();
+  });
+})();
 </script>
 <script>
 // Claude API 키: 저장하면 이 PC에 Claude Code가 없어도 분석이 돈다. 키 자체는 서버가 다시 내려주지 않는다(가린 값만).

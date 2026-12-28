@@ -869,7 +869,13 @@ def _run_analyze_job(
 
 @app.route("/")
 def index():
-    return render_template_string(INDEX_TEMPLATE)
+    from src.projects import list_projects
+    try:
+        projects = list_projects()
+    except Exception:  # noqa: BLE001 - 목록이 깨져도 첫 화면(새 분석)은 떠야 한다
+        traceback.print_exc()
+        projects = []
+    return render_template_string(INDEX_TEMPLATE, projects=projects)
 
 
 def _claude_backend_status() -> dict:
