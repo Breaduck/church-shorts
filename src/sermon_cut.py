@@ -2474,6 +2474,212 @@ def build_enumeration_cuts(
 # ---------------------------------------------------------------------------
 # 5. 전체 흐름
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 6. 놓친 예화 되찾기 · 앞 사정 붙이기 (2026-12-29)
+#
+# 실측(CY3XYY7Dj-U 12/27 설교, 사람이 전사 전체와 대조): 1차 패스가 (a) 'AI 부정으로 만점 → 입학 취소 → 도자기 강도 시험'
+# 예화(S275~S288, 58초, 혼자 서는 이야기)를 후보로 내지 않았고, (b) '난 너를 몰라' 컷을 "제가 이래 봬도…"(S298)에서
+# 열어 누가 누구 앞에서 하는 말인지 알 수 없었다 — 그 장면을 세우는 "하나님 앞에 섰을 때… 너 누구냐?"(S289~S292)는
+# 7문장 앞에 있었다. 둘 다 프롬프트 문구로는 반복해서 못 잡던 유형이라 구조로 푼다:
+#   (a) 예화 시작 표지가 있는데 어느 컷에도 안 들어간 대목만 모아 '이 대목이 혼자 서는가'를 한 번 더 묻는다(재현율).
+#   (b) 펀치 대목의 드문 낱말이 컷 앞쪽에서 먼저 나온 자리(= 설교자가 장면을 처음 세운 곳)를 찾아, 그 블록을 앞에 붙이고
+#       사이를 들어낸 후보를 만든다. 원래 컷과 같은 채점 호출에서 나란히 재고, 더 나을 때만 바꾼다.
+_ILLUSTRATION_START = re.compile(
+    r"(최근에|얼마\s*전|며칠\s*전|지난\s*(?:주|해|달|번)|어느\s*날|한\s*번은|예전에|옛날에|몇\s*(?:년|달|주|일)\s*전|"
+    r"어떤\s*(?:사람|분|집사|권사|장로|청년|학생|아이|엄마|아버지|부부|성도|목사|할머니|할아버지)|예를\s*들(?:어|면)|"
+    r"제가\s*(?:아는|어렸을|젊었을|군대|전에|예전에|한번은)|우리\s*교회\s*(?:어떤|한)\s|뉴스|신문에|기사를|"
+    r"라는\s*(?:영화|책|드라마)|실험을|연구\s*결과)")
+_RECALL_HEAD_CHARS = 28        # 표지는 문장 머리에서만 본다(문장 중간의 '어떤 사람'은 예화 시작이 아니다)
+_RECALL_WINDOW_SENTENCES = 16
+_RECALL_WINDOW_SEC = 100.0
+_RECALL_MIN_SEC = 20.0
+_RECALL_MAX_WINDOWS = 6
+
+
+def find_uncovered_illustrations(sentences: list[Sentence], cuts: list[dict]) -> list[tuple[int, int]]:
+    """예화 시작 표지가 있는데 어느 컷의 구간에도 들지 않은 대목의 (첫 문장, 끝 문장) 창 목록."""
+    covered: set[int] = set()
+    for c in cuts:
+        covered.update(range(int(c["start"]), int(c["end"]) + 1))
+    n = len(sentences)
+    out: list[tuple[int, int]] = []
+    last_end = -1
+    for i, s in enumerate(sentences):
+        if i <= last_end or i in covered:
+            continue
+        if s.text.strip().endswith("?") or not _ILLUSTRATION_START.search(s.text[:_RECALL_HEAD_CHARS]):
+            continue   # "청지기는 어떤 사람이에요?" 같은 물음은 예화 시작이 아니다
+        j = i
+        while (j + 1 < n and (j + 1) not in covered and j + 1 - i < _RECALL_WINDOW_SENTENCES
+               and sentences[j + 1].end - s.start <= _RECALL_WINDOW_SEC):
+            j += 1
+        if sentences[j].end - s.start < _RECALL_MIN_SEC:
+            continue
+        out.append((i, j))
+        last_end = j
+        if len(out) >= _RECALL_MAX_WINDOWS:
+            break
+    return out
+
+
+def build_recall_prompt(windows: list[tuple[int, int]], sentences: list[Sentence], hard_max_sec: float) -> str:
+    blocks = []
+    for k, (a, b) in enumerate(windows):
+        lines = [f"S{s.idx} [{_fmt_ts(s.start)}] {s.text}" for s in sentences[a: b + 1]]
+        before = " ".join(s.text for s in sentences[max(0, a - 2): a])
+        blocks.append(f"### 대목 {k} (S{a}~S{b})\n(바로 앞 흐름: {before})\n" + "\n".join(lines))
+    return f"""너는 설교 영상에서 쇼츠를 고르는 편집자다. 아래는 1차 선정에서 **후보로 뽑히지 않은** 대목들이다.
+각 대목은 예화·비유·실화가 시작되는 자리다. 대목마다 "이 이야기가 설교를 처음 보는 사람에게 혼자서 통하는 쇼츠가 되는가"만
+판단하라.
+
+## 뽑는 기준
+- 구체적인 사건·사물·사람이 있고(누가 무엇을 했다), 그 이야기가 대목 안에서 **끝까지** 간다(결과·반전·한 줄 정리).
+- 앞 설교 내용을 몰라도 첫 문장부터 따라갈 수 있다.
+- 남기는 길이는 20~{int(hard_max_sec)}초. 길면 skip으로 곁가지를 들어낸다.
+## 뽑지 않는 것
+- 한두 문장 스쳐 가는 예시, 결말 없이 다음 화제로 넘어가는 대목, 성경 본문 해설.
+- 정치, 집단 일반화, 남(이단·타종교·특정 집단)을 비판·경계하는 이야기, 성경 인물의 행적이 주된 이야기.
+- 시청자는 교회에 안 다니는 사람도 포함한 일반 대중이다.
+뽑을 게 없으면 빈 배열이 정직한 답이다. 억지로 채우지 마라.
+
+{chr(10).join(blocks)}
+
+## 출력 형식
+다른 설명 없이 JSON 배열만(```json 코드블록). 번호는 위 S번호의 정수만, 대목 범위를 벗어나지 마라. skip은 없으면 빈 배열.
+```json
+[
+  {{"core": 123, "start": 118, "end": 131, "skip": [], "appeal": "재미 / 감동 / 뜨끔 / 교훈 / 위로 중 하나",
+    "scene": "내용 한 줄(구체가 드러나게)",
+    "thesis": "착지 문장을 전사본 표현 그대로",
+    "why": "왜 이 대목에서 사람이 멈추는지 한 문장"}}
+]
+```
+"""
+
+
+def recall_missed_illustrations(
+    sentences: list[Sentence], cuts: list[dict], model: str, thinking_tokens: int,
+    min_sec: float, max_sec: float, hard_max_sec: float, max_span_sec: float | None = None,
+    timeout_sec: int = 600,
+) -> tuple[list[dict], list[dict]]:
+    """어느 컷에도 안 들어간 예화 대목을 한 번 더 물어 검증을 통과한 컷만 돌려준다. (새 컷들, 로그)."""
+    windows = find_uncovered_illustrations(sentences, cuts)
+    if not windows:
+        return [], []
+    raw = _invoke_claude_json(
+        build_recall_prompt(windows, sentences, hard_max_sec), model=model, thinking_tokens=thinking_tokens,
+        timeout_sec=timeout_sec, max_clips=len(windows),
+    )
+    out: list[dict] = []
+    log: list[dict] = [{"windows": [list(w) for w in windows]}]
+    for rc in raw or []:
+        try:
+            a, b = int(rc["start"]), int(rc["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not any(wa <= a and b <= wb for wa, wb in windows):   # 창 밖으로 나간 답은 버린다(기존 컷과 겹친다)
+            log.append({"raw": rc, "dropped": "대목 범위 밖"})
+            continue
+        cut, vlog = verify_and_fix(rc, sentences, min_sec, max_sec, hard_max_sec, max_span_sec=max_span_sec)
+        if cut is None:
+            log.append({"raw": rc, "dropped": "검증 탈락", "log": vlog})
+            continue
+        why = polemic_reason(cut, sentences) or bible_story_reason(cut, sentences) or biased_claim_reason(cut, sentences)
+        if why:
+            log.append({"raw": rc, "dropped": why})
+            continue
+        cut["recalled"] = True
+        out.append(cut)
+        log.append({"raw": rc, "fixed": cut, "log": vlog})
+    return out, log
+
+
+_ECHO_LOOKBACK_SENTENCES = 14
+_ECHO_LOOKBACK_SEC = 100.0
+_ECHO_MIN_GAP_SENTENCES = 3     # 이보다 가까우면 그냥 앞으로 늘리는 문제(정밀 패스·이해도 수선의 몫)
+_ECHO_BLOCK_MAX_SEC = 28.0
+_ECHO_GENERIC_KEYS = {"그러", "그래", "이러", "이렇", "그렇", "다시", "말하", "정말", "이건", "그건", "이게", "그게", "여러", "우리"}
+
+
+def _echo_keys(text: str) -> set[str]:
+    """낱말의 앞 두 글자 — '누구냐/누구야/누구'처럼 어미만 다른 같은 말을 하나로 본다."""
+    return {st[:2] for st in _content_stems(text) if len(st) >= 2} - _ECHO_GENERIC_KEYS
+
+
+def echo_setup_variant(cut: dict, sentences: list[Sentence], hard_max_sec: float) -> dict | None:
+    """펀치 대목의 드문 낱말이 컷보다 앞에서 먼저 나온 블록을 앞에 붙이고 사이를 들어낸 후보. 없으면 None.
+
+    설교자는 장면을 먼저 한 번 세우고("하나님 앞에 섰을 때… 너 누구냐?"), 다른 말을 하다가, 다시 돌아와 그 장면을
+    길게 재연하며 친다("너 누구야? 난 너를 몰라"). 1차 패스는 재연만 잘라 오므로 장면이 빠진다."""
+    if cut.get("enum"):
+        return None
+    start, end, core = int(cut["start"]), int(cut["end"]), int(cut["core"])
+    skips = _skips_of(cut)
+    kept = {k for a, b in kept_runs(start, end, skips) for k in range(a, b + 1)}
+    punch_keys: set[str] = set()
+    for k in range(max(start, core - 2), min(end, core + 1) + 1):
+        if k in kept:
+            punch_keys |= _echo_keys(sentences[k].text)
+    if not punch_keys:
+        return None
+    df: dict[str, int] = {}
+    for s in sentences:
+        for key in _echo_keys(s.text):
+            df[key] = df.get(key, 0) + 1
+    rare_max = max(4, int(len(sentences) * 0.015))
+    rare = {k for k in punch_keys if df.get(k, 0) <= rare_max}
+    if not rare:
+        return None
+    hit = None
+    for j in range(start - _ECHO_MIN_GAP_SENTENCES, max(-1, start - _ECHO_LOOKBACK_SENTENCES - 1), -1):
+        if j < 0 or sentences[start].start - sentences[j].start > _ECHO_LOOKBACK_SEC:
+            break
+        if _echo_keys(sentences[j].text) & rare:
+            hit = j
+            break
+    if hit is None:
+        return None
+    # 메아리가 이어진 문장들을 한 블록으로(바로 앞 문장도 펀치의 드문 낱말을 갖고 있으면 포함).
+    j0 = hit
+    while j0 > 0 and hit - j0 < 2 and _echo_keys(sentences[j0 - 1].text) & rare:
+        j0 -= 1
+    # 낱말 하나만 겹치는 건 우연이다(실측 오탐: '살아'·'맡은'·'않습' 한 낱말) — 블록 전체에서 드문 낱말 2개 이상.
+    block_keys: set[str] = set()
+    for k in range(j0, hit + 1):
+        block_keys |= _echo_keys(sentences[k].text)
+    if len(block_keys & rare) < 2:
+        return None
+    echo0 = j0
+    # 블록의 머리: 접속어로 시작하거나 앞 문장이 안 끝난 문장이면 그 앞 문장부터(최대 3문장).
+    for _ in range(3):
+        if j0 <= 0:
+            break
+        if _CONNECTOR_START.match(sentences[j0].text.strip()) or _is_incomplete(sentences[j0 - 1].text):
+            j0 -= 1
+        else:
+            break
+    # 블록의 꼬리: 물음으로 끝나거나 3초 안 되는 짧은 문장이면 그 답·결과 한 문장까지.
+    j1 = hit
+    hs = sentences[hit]
+    if j1 + 1 < start - 1 and (hs.text.strip().endswith("?") or hs.end - hs.start < 3.0):
+        j1 += 1
+    if start - 1 - j1 < 2:   # 들어낼 게 2문장도 안 되면 점프컷으로 얻는 게 없다
+        return None
+    new_skips = sorted(skips + [(j1 + 1, start - 1)])
+    # 길이 상한을 넘으면 머리를 한 문장씩 덜어 본다(메아리 문장 자체는 남긴다).
+    while j0 < echo0 and (sentences[j1].end - sentences[j0].start > _ECHO_BLOCK_MAX_SEC
+                          or _eff_dur(sentences, j0, end, new_skips) > float(hard_max_sec)):
+        j0 += 1
+    if sentences[j1].end - sentences[j0].start > _ECHO_BLOCK_MAX_SEC:
+        return None
+    if _eff_dur(sentences, j0, end, new_skips) > float(hard_max_sec):
+        return None
+    kept_before = " ".join(s.text for s in sentences[j0: j1 + 1])
+    if _seam_problem(sentences[j1], sentences[start], kept_before):
+        return None
+    return {**cut, "start": j0, "skip": [list(x) for x in new_skips], "echo_setup": [j0, j1]}
+
+
 def select_highlights_v2(
     transcript: Transcript,
     min_clips: int,
@@ -2556,6 +2762,25 @@ def select_highlights_v2(
     for m in biased_log:
         print(f"[v2] 편향 주장 필터: {m}", flush=True)
     fixed = dedupe_cuts(fixed, sentences)
+    # --- 놓친 예화 되찾기: 예화 시작 표지가 있는데 어느 컷에도 안 든 대목만 한 번 더 묻는다(없으면 호출도 없다).
+    recall_log: list[dict] = []
+    try:
+        if on_progress:
+            on_progress(0.69, "후보에서 빠진 예화가 있는지 다시 보는 중...")
+        recalled, recall_log = recall_missed_illustrations(
+            sentences, fixed, model=model, thinking_tokens=refine_thinking_tokens,
+            min_sec=min_duration_sec, max_sec=max_duration_sec, hard_max_sec=hard_max_duration_sec,
+            max_span_sec=max_span_sec,
+        )
+        if recalled:
+            before_n = len(fixed)
+            fixed = dedupe_cuts(fixed + recalled, sentences)   # 기존 컷이 앞이라 겹치면 기존 컷이 남는다
+            print(f"[v2] 놓친 예화 되찾기: {len(fixed) - before_n}개 추가 "
+                  + ", ".join(f"S{c['start']}~S{c['end']}" for c in fixed if c.get("recalled")), flush=True)
+    except QuotaExceededError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 되찾기 실패로 기존 선정을 잃지 않는다
+        print(f"[v2] 놓친 예화 되찾기 실패: {exc}", flush=True)
     # 나열형 교훈(첫째·둘째·셋째)은 무조건 한 컷(위 4-1). 일반 검증·필터·중복제거를 거치지 않고 맨 앞에 둔다.
     enum_logs: list[dict] = []
     try:
@@ -2595,7 +2820,7 @@ def select_highlights_v2(
             dbg = {
                 "sentences": [{"idx": s.idx, "start": s.start, "end": s.end, "text": s.text} for s in sentences],
                 "raw_cuts": raw_cuts, "verify": verify_logs, "merge_log": merge_log, "polemic_log": polemic_log,
-                "bible_log": bible_log, "biased_log": biased_log, "enum_log": enum_logs, "refine_log": refine_log,
+                "bible_log": bible_log, "biased_log": biased_log, "enum_log": enum_logs, "refine_log": refine_log, "recall_log": recall_log,
                 "final_cuts": [{**c, "start_sec": sentences[c["start"]].start, "end_sec": sentences[c["end"]].end,
                                 "keep_ranges": cut_keep_ranges(c, sentences),
                                 "eff_sec": _eff_dur(sentences, c["start"], c["end"], _skips_of(c))}
@@ -2617,6 +2842,18 @@ def select_highlights_v2(
             "index": i, "duration": _eff_dur(sentences, c["start"], c["end"], _skips_of(c)),
             "appeal": c.get("appeal", ""), "core_line": sentences[c["core"]].text, "text": text,
         })
+    # --- 앞 사정 붙이기 후보: 원래 컷과 같은 호출에서 나란히 채점해 더 나을 때만 바꾼다(아래).
+    echo_variants: list[tuple[int, dict]] = []
+    for i, c in enumerate(fixed):
+        v = echo_setup_variant(c, sentences, hard_max_duration_sec)
+        if v is not None:
+            runs = kept_runs(v["start"], v["end"], _skips_of(v))
+            items.append({
+                "index": len(items), "duration": _eff_dur(sentences, v["start"], v["end"], _skips_of(v)),
+                "appeal": v.get("appeal", ""), "core_line": sentences[v["core"]].text,
+                "text": " … ".join(" ".join(x.text for x in sentences[a: b + 1]) for a, b in runs),
+            })
+            echo_variants.append((i, v))
     if on_progress:
         on_progress(0.72, "확정된 구간을 채점하는 중...")
     scored: dict[int, dict] = {}
@@ -2632,6 +2869,23 @@ def select_highlights_v2(
                 continue
     except Exception as exc:  # noqa: BLE001 - 채점 실패해도 컷은 살린다
         print(f"[v2] 2차 채점 실패(컷은 유지, 기본 점수): {exc}", flush=True)
+
+    # 앞 사정을 붙인 후보가 이해도는 안 떨어지면서 (이해도+훅+결말) 합이 1점 이상 높으면 그 후보로 바꾼다.
+    for k, (i, v) in enumerate(echo_variants):
+        rv, ro = scored.pop(len(fixed) + k, None), scored.get(i)
+        if not rv or not ro:
+            continue
+        def _tot(r: dict) -> float:
+            return sum((_num(r.get(x)) or 0) for x in ("followable", "hook", "payoff"))
+        fo, fv = _num(ro.get("followable")) or 0, _num(rv.get("followable")) or 0
+        if fv >= fo and _tot(rv) >= _tot(ro) + 1:
+            print(f"[v2] 앞 사정 붙이기 클립 {i}: S{fixed[i]['start']} → S{v['start']}~S{v['echo_setup'][1]} + S{fixed[i]['start']}~ "
+                  f"(이해도 {fo:.0f}→{fv:.0f}, 합 {_tot(ro):.0f}→{_tot(rv):.0f})", flush=True)
+            fixed[i] = v
+            scored[i] = {**rv, "index": i}
+        else:
+            print(f"[v2] 앞 사정 붙이기 클립 {i}: 후보 S{v['start']}~ 채택 안 함 "
+                  f"(이해도 {fo:.0f}→{fv:.0f}, 합 {_tot(ro):.0f}→{_tot(rv):.0f})", flush=True)
 
     # --- 이해도 수선(2026-11-16): 처음 보는 눈(채점)이 "여기서 막힌다"고 한 컷은 그 지점을 정밀 패스에 돌려줘 한 번 고치게
     # 하고, 고친 컷만 다시 채점해 이해도가 오르면 받아들인다. 관문 탈락 컷이 있을 때만 호출 2회가 더 든다.

@@ -2035,7 +2035,12 @@ def _snap_clip_start_to_sentence(
     # 다시 구우면 아래 '꼬리 밀기'가 발동해 구울 때마다 0.05초씩 당겨지거나, 짧은 첫 문장을 통째로 버렸다.
     if any(abs(t - clip.start) <= 0.2 for t in sentence_starts):
         return clip.start
-    if prev_start is not None and 0.35 <= clip.start - prev_start <= max_back:
+    # 시작이 '앞 문장이 끝난 뒤의 쉼'에 서 있으면 앞 문장으로 되돌리지 않는다(2026-12-29 실측 CY3XYY7Dj-U 1번):
+    # 첫 단어 '어떤'의 시각이 쉼 뒤(실제 발화 자리)로 바로잡히자 clip.start가 "…능히 세상을 이긴다." 바로 뒤의 쉼에
+    # 놓였고, 여기서 1.8초를 되돌려 앞 문장 꼬리가 클립 머리와 첫 자막에 들어갔다. 문장 사이는 이미 경계다.
+    _before = [w for w in words if w.start <= clip.start + 0.05]
+    at_boundary = bool(_before) and _is_sentence_final(_before[-1].text) and _before[-1].end <= clip.start + 0.15
+    if not at_boundary and prev_start is not None and 0.35 <= clip.start - prev_start <= max_back:
         # 문장 시작과 clip.start 사이에 단어 없는 공백(1.5초+)이 끼어 있으면 당기지 않는다(2026-11-17 실측):
         # 선정이 "첫째는 읽어 보시죠. 첫째 시작."을 빼고 676초부터 잡았는데, whisper가 그 멘트를 못 받아쓰고
         # '첫째는(672.5) 하나님의 …(3.4초 공백)… 약속을'로 한 문장을 만들어, 여기서 3.5초를 되돌려
@@ -2115,23 +2120,47 @@ def reconcile_precise_with_base(segs: list, base_segments: list) -> int:
     changed = 0
 
     # (1) 엉뚱한 시각에 놓인 연속 단어를 자동자막의 같은 순서 자리로 옮긴다.
-    def _misplaced(w) -> bool:
+    def _misplaced(w, near: float = NEAR) -> bool:
         key = norm(w.text)
         if not key:
             return False
         same = [b.start for b, k in zip(base, base_keys) if k == key]
-        return bool(same) and min(abs(t - w.start) for t in same) > NEAR
+        return bool(same) and min(abs(t - w.start) for t in same) > near
+
+    def _move_single(w, nxt) -> int:
+        """한 단어만 밀린 경우(실측: '제가'가 쉼 앞에 놓여 클립 밖으로 나가 첫 자막이 "이래 봬도"로 시작):
+        자동자막에서 그 단어 바로 뒤 단어가 정밀 전사의 다음 단어와 같은 말이고 시각도 1.5초 안이면 그 자리로."""
+        key, nkey = norm(w.text), norm(nxt.text)
+        for p in range(len(base) - 1):
+            if (base_keys[p] == key and nkey[:2] and base_keys[p + 1][:2] == nkey[:2]
+                    and abs(base[p + 1].start - nxt.start) < 1.5 and -0.8 < nxt.start - base[p].start < 1.5):
+                if base[p].start > nxt.start - 0.25 and nxt.end - nxt.start > 0.5:
+                    # 자동자막은 이 단어를 정밀 전사의 '다음 단어 시작'보다 뒤에 둔다 = 다음 단어의 머리가 실은 이 단어다.
+                    # 다음 단어 앞을 조금 내어 그 자리에 놓는다(앞으로 빼면 클립 시작 밖으로 나가 또 빠진다).
+                    st = nxt.start
+                    w.start, w.end = round(st, 3), round(st + 0.2, 3)
+                    nxt.start = round(st + 0.2, 3)
+                else:
+                    st = min(base[p].start, nxt.start - 0.25)
+                    w.start, w.end = round(st, 3), round(max(st + 0.1, min(st + 0.6, nxt.start - 0.02)), 3)
+                return 1
+        return 0
 
     order = sorted(words, key=lambda w: w.start)
     i = 0
     while i < len(order):
         if not _misplaced(order[i]):
+            # 3초까진 아니어도 1.5초 넘게 어긋난 단어 하나: 다음 단어 짝이 맞을 때만 옮긴다(조건이 엄격해 오탐이 적다).
+            if i + 1 < len(order) and _misplaced(order[i], 1.5) and order[i + 1].start - order[i].end > 0.8:
+                changed += _move_single(order[i], order[i + 1])
             i += 1
             continue
         j = i
         while j + 1 < len(order) and _misplaced(order[j + 1]) and order[j + 1].start - order[j].end < 1.5:
             j += 1
         run = order[i:j + 1]
+        if len(run) == 1 and j + 1 < len(order):
+            changed += _move_single(run[0], order[j + 1])
         if len(run) >= 2:
             keys = [norm(w.text) for w in run]
             for p in range(len(base) - len(run) + 1):
