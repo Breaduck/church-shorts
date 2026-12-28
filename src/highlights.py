@@ -754,6 +754,51 @@ def refine_titles(
     return replaced
 
 
+CLAUDE_SYSTEM_PROMPT = "너는 교회 쇼츠 편집 전문가다. 지시받은 형식대로만 출력한다."
+
+
+def _invoke_claude_api_json(
+    prompt: str, model: str, thinking_tokens: int, timeout_sec: int, on_progress,
+    max_clips: int, allowed_tools: str,
+) -> list[dict]:
+    """_invoke_claude_json의 API 경로. 진행률 문구·JSON 추출·한도 오류 종류는 CLI 경로와 같게 맞춘다."""
+    from src import claude_api
+    from src.models import ANALYSIS_MODEL
+
+    def _notify(frac: float, msg: str) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(min(0.99, max(0.0, frac)), msg)
+        except Exception:  # noqa: BLE001 - 진행률 표시 실패가 선정을 죽이면 안 됨
+            pass
+
+    expect_chars = max(1.0, float(max_clips) * 1000.0)
+    state = {"chars": 0, "clips": 0, "tail": ""}
+    mark = '"start"'
+
+    def _on_text(chunk: str) -> None:
+        state["chars"] += len(chunk)
+        scan = state["tail"] + chunk
+        state["clips"] += scan.count(mark) - state["tail"].count(mark)
+        state["tail"] = scan[-(len(mark) - 1):]
+        n = state["clips"]
+        _notify(0.40 + 0.59 * min(1.0, state["chars"] / expect_chars),
+                f"후보 작성 중... ({min(n, max_clips)}번째 클립)" if n else "후보 작성 중...")
+
+    # 생각 내용은 API가 돌려주지 않아(display 기본 omitted) 첫 글자가 올 때까지는 이 문구로 머문다.
+    _notify(0.05, "AI가 전사본 전체를 읽으며 구간을 고르는 중...")
+    try:
+        text = claude_api.invoke(
+            prompt, model or ANALYSIS_MODEL, system=CLAUDE_SYSTEM_PROMPT,
+            thinking_tokens=thinking_tokens, timeout_sec=timeout_sec, on_text=_on_text,
+            web_search="WebSearch" in (allowed_tools or ""),
+        )
+    except claude_api.ClaudeApiQuotaError as e:
+        raise QuotaExceededError(str(e)) from e
+    return _extract_json_array(text)
+
+
 def _invoke_claude_json(
     prompt: str,
     model: str = "",
@@ -770,7 +815,13 @@ def _invoke_claude_json(
 
     allowed_tools: 빈 문자열(기본)이면 도구를 전부 끈다(단발 텍스트 분석 최적화).
     "WebSearch"처럼 지정하면 그 도구만 허용·자동승인한다 — 가사 확인처럼 모델 기억만으론
-    부족해 실제 인터넷 검색이 필요한 경우용(사용자 요청 2026-09-05)."""
+    부족해 실제 인터넷 검색이 필요한 경우용(사용자 요청 2026-09-05).
+
+    API 키가 설정돼 있으면(src/claude_api.py) CLI 대신 Claude API로 바로 호출한다 — Claude Code가 없는 PC에서도 돈다."""
+    from src import claude_api
+    if claude_api.available():
+        return _invoke_claude_api_json(prompt, model, thinking_tokens, timeout_sec, on_progress,
+                                       max_clips, allowed_tools)
     claude_path = shutil.which("claude")
     if not claude_path:
         raise RuntimeError("claude CLI를 PATH에서 찾을 수 없습니다 (claude --version으로 설치 확인)")

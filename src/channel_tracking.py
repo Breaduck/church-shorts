@@ -41,6 +41,10 @@ MATCH_THRESHOLD = 0.85   # 제목 유사도. 올릴 때 조사·문장부호를 
 MIN_AGE_DAYS_FOR_RATING = 7
 HIT_RATIO = 2.0          # 채널 중앙값의 2배 이상 → hit
 FLOP_RATIO = 0.5         # 절반 이하 → flop
+SEEDED_FRAC = 0.35       # 천장의 35% 이상이면 '피드에 실림'(실측: 실린 쪽 최저 382·안 실린 쪽 최고 205, 천장 약 1,150)
+MIN_AGE_DAYS_FOR_EXPOSURE = 3
+ERA_DAYS = 14            # '같은 시기'로 보는 앞뒤 일수
+DETAIL_LIMIT = 80       # 한 번 동기화에 개별 조회할 영상 수 상한(봇 차단 회피)
 
 
 def _norm(title: str) -> str:
@@ -86,7 +90,51 @@ def fetch_details(youtube_id: str) -> dict:
         "likes": info.get("like_count"),
         "comments": info.get("comment_count"),
         "upload_date": info.get("upload_date") or "",   # YYYYMMDD
+        "duration": info.get("duration"),               # 초(업로드된 영상 실제 길이 — 배속·점프컷 반영)
     }
+
+
+def mark_exposure(shorts: list[dict], now: Optional[datetime] = None) -> float:
+    """각 쇼츠에 seeded(쇼츠 피드에 실렸는가)·informative(그 결과가 내용 탓일 수 있는가)를 붙인다. 반환: 천장.
+
+    2026-12-28 실측(35개): 이 채널 조회수는 연속 분포가 아니라 두 덩어리다 — 피드에 실린 영상은 600~1,500회,
+    안 실린 영상은 28~205회(좋아요는 양쪽 다 4~9개 = 구독자만 본 것). 9월 초에 올린 13개는 길이·예측 점수와
+    무관하게 전부 실렸고, 11/20~12/4의 3개는 예측 68·67·46점이 전부 안 실렸다. 그래서 '채널 중앙값 대비 배수'로
+    클립 내용을 평가하면 올린 시기를 내용으로 착각한다(68점·hook 7 클립이 FLOP 사례로 프롬프트에 실렸다).
+    - seeded: 조회수 ≥ 천장(상위 절반의 중앙값) × SEEDED_FRAC.
+    - informative: 앞뒤 ERA_DAYS일 안에 올린 다른 쇼츠 중 결과가 반대인 것이 있다 — 같은 시기에 실린 것도
+      안 실린 것도 있어야 그 차이를 내용에 돌릴 수 있다. 전부 같은 결과였던 시기는 채널 사정이지 클립 탓이 아니다."""
+    now = now or datetime.now()
+
+    def _settled(s) -> bool:
+        # 올린 지 MIN_AGE_DAYS_FOR_EXPOSURE일이 안 된 영상은 아직 판정하지 않는다(조회수는 이틀이면 굳는다).
+        try:
+            return (now - datetime.strptime(s.get("upload_date") or "", "%Y%m%d")).days >= MIN_AGE_DAYS_FOR_EXPOSURE
+        except ValueError:
+            return True   # 게시일을 모르는 옛 스냅숏은 이미 굳은 것으로 본다
+
+    for s in shorts:
+        s["seeded"], s["informative"] = None, False
+    have = [s for s in shorts if isinstance(s.get("views"), int) and _settled(s)]
+    if not have:
+        return 0.0
+    top = sorted((s["views"] for s in have), reverse=True)[:max(1, len(have) // 2)]
+    ceiling = float(statistics.median(top))
+    for s in have:
+        s["seeded"] = s["views"] >= ceiling * SEEDED_FRAC
+
+    def _day(s):
+        try:
+            return datetime.strptime(s.get("upload_date") or "", "%Y%m%d")
+        except ValueError:
+            return None
+
+    for s in have:
+        d0 = _day(s)
+        s["informative"] = bool(d0) and any(
+            o is not s and _day(o) and abs((_day(o) - d0).days) <= ERA_DAYS and o["seeded"] != s["seeded"]
+            for o in have)
+    return ceiling
 
 
 def _clip_index(output_root: Path = OUTPUT_ROOT) -> list[tuple[str, str, int, object]]:
@@ -173,20 +221,29 @@ def sync_channel(channel_url: str = "", now: Optional[datetime] = None, details:
             prev = {}
     index = _clip_index()
 
+    n_detail = 0
     for s in shorts:
         m = match_clip(s["title"], index)
         s["matched"] = {"video_id": m[0], "clip_index": m[1], "similarity": round(m[3], 3)} if m else None
         old = prev.get(s["id"]) or {}
         s["upload_date"] = old.get("upload_date", "")
         s["likes"], s["comments"] = old.get("likes"), old.get("comments")
-        # 세부 지표(개별 요청)는 우리 클립과 맞은 것만 — 요청 수를 줄여 봇 차단을 피한다.
-        if details and m:
+        # 세부 지표(개별 요청). 예전엔 우리 클립과 맞은 것만 요청했는데, 2026-12-28 실측에서 쇼츠 탭 flat 목록이
+        # 조회수를 아예 안 돌려줘(35개 전부 None) 안 맞은 17개가 조회수 없이 남고 채널 중앙값이 매칭된
+        # 18개만으로 계산됐다. 조회수가 비었거나 게시일을 아직 모르는 영상도 개별 조회한다(최신 DETAIL_LIMIT개까지).
+        need = bool(m) or s.get("views") is None or not s["upload_date"]
+        if details and need and n_detail < DETAIL_LIMIT:
+            n_detail += 1
             d = fetch_details(s["id"])
-            for k in ("likes", "comments", "upload_date"):
+            for k in ("likes", "comments", "upload_date", "duration"):
                 if d.get(k) not in (None, ""):
                     s[k] = d[k]
             if d.get("views") is not None:
                 s["views"] = d["views"]
+        if s.get("duration") is None and old.get("duration") is not None:
+            s["duration"] = old["duration"]
+        if s.get("views") is None and old.get("views") is not None:
+            s["views"] = old["views"]   # 이번에 못 읽었으면 지난 값 유지(None으로 덮어쓰면 중앙값이 흔들린다)
         s["history"] = (old.get("history") or [])[-60:]
         if s.get("views") is not None:
             s["history"].append({"checked_at": now.isoformat(timespec="seconds"), "views": s["views"],
@@ -194,6 +251,7 @@ def sync_channel(channel_url: str = "", now: Optional[datetime] = None, details:
 
     view_list = [s["views"] for s in shorts if isinstance(s.get("views"), int)]
     median = float(statistics.median(view_list)) if view_list else 0.0
+    ceiling = mark_exposure(shorts, now)
 
     feedback = {(r.video_id, r.clip_index): r for r in load_feedback()}
     matched = 0
@@ -216,14 +274,20 @@ def sync_channel(channel_url: str = "", now: Optional[datetime] = None, details:
         rec.upload_date = s.get("upload_date", "") or rec.upload_date
         if rec.views is not None and median > 0:
             rec.view_ratio = round(rec.views / median, 2)
+        rec.seeded = s.get("seeded")
+        rec.informative = bool(s.get("informative"))
+        if s.get("duration"):
+            rec.duration = float(s["duration"])
         if rec.auto_rated:
             rec.rating = _auto_rating(rec.views, median, s.get("upload_date", ""), now) or RATING_OK
         upsert_feedback(rec)
 
     atomic_write_text(SNAPSHOT_PATH, json.dumps(
         {"channel": channel_url, "synced_at": now.isoformat(timespec="seconds"),
-         "median_views": median, "shorts": shorts}, ensure_ascii=False, indent=2))
-    return {"total": len(shorts), "matched": matched, "median_views": median}
+         "median_views": median, "ceiling_views": ceiling, "shorts": shorts}, ensure_ascii=False, indent=2))
+    seeded = sum(1 for s in shorts if s.get("seeded"))
+    return {"total": len(shorts), "matched": matched, "median_views": median,
+            "ceiling_views": ceiling, "seeded": seeded}
 
 
 if __name__ == "__main__":

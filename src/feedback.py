@@ -60,6 +60,11 @@ class PerformanceRecord:
     # 게시일(YYYYMMDD)과 조회수의 채널 중앙값 대비 배수 — 갓 올린 영상을 근거에서 빼고, 날것 조회수 대신 배수로 본다.
     upload_date: str = ""
     view_ratio: Optional[float] = None
+    # 채널 자동 추적이 붙이는 노출 판정(channel_tracking.mark_exposure). seeded=쇼츠 피드에 실렸는가,
+    # informative=같은 시기에 반대 결과가 있어 이 결과를 내용 탓으로 볼 수 있는가. duration=업로드본 길이(초).
+    seeded: Optional[bool] = None
+    informative: bool = False
+    duration: Optional[float] = None
 
 
 def load_feedback(path: Path = FEEDBACK_PATH) -> list[PerformanceRecord]:
@@ -146,6 +151,31 @@ def _usable(r: PerformanceRecord, now: datetime) -> bool:
     return age >= MIN_AGE_DAYS_FOR_EVIDENCE
 
 
+MIN_GROUP_FOR_SIGNAL = 3        # 실린 쪽·안 실린 쪽 각각 이만큼은 있어야 비교한다
+MIN_SCORE_GAP_FOR_SIGNAL = 8.0  # 두 쪽의 평균 예측 점수 차가 이보다 작으면 '갈리지 않는다'
+
+
+def _evidence(r: PerformanceRecord) -> bool:
+    """이 기록의 조회수를 클립 내용의 근거로 써도 되는가.
+
+    2026-12-28 실측: 이 채널은 조회수가 '쇼츠 피드에 실렸나'로 두 덩어리(600~1,500 / 28~205)로 갈리고, 그게
+    올린 시기에 크게 좌우된다(9월 초 13개는 전부 실림, 11/20~12/4 3개는 예측 68·67·46점이 전부 안 실림).
+    같은 시기에 반대 결과가 함께 있는 기록(informative)만 내용의 근거가 된다. 사람이 직접 매긴 기록은 그대로 믿는다."""
+    return (not r.auto_rated) or bool(r.informative)
+
+
+def exposure_signal(records: list[PerformanceRecord]) -> Optional[tuple[int, int, float, float]]:
+    """(실린 수, 안 실린 수, 실린 쪽 평균 예측, 안 실린 쪽 평균 예측). 비교할 만큼 없거나 차이가 작으면 None."""
+    ins = [r.predicted_score for r in records if r.seeded is True and r.predicted_score is not None]
+    outs = [r.predicted_score for r in records if r.seeded is False and r.predicted_score is not None]
+    if len(ins) < MIN_GROUP_FOR_SIGNAL or len(outs) < MIN_GROUP_FOR_SIGNAL:
+        return None
+    m_in, m_out = sum(ins) / len(ins), sum(outs) / len(outs)
+    if abs(m_in - m_out) < MIN_SCORE_GAP_FOR_SIGNAL:
+        return None
+    return len(ins), len(outs), m_in, m_out
+
+
 def format_feedback_for_prompt(
     records: list[PerformanceRecord], max_examples: int = 12, purpose: str = "select",
     now: Optional[datetime] = None,
@@ -156,7 +186,11 @@ def format_feedback_for_prompt(
     '다 비슷하게 낮다'로만 읽힌다). 쓸 만한 기록이 MIN_RECORDS_FOR_BLOCK 미만이면 빈 문자열."""
     now = now or datetime.now()
     usable = [r for r in records if _usable(r, now)]
-    if len(usable) < MIN_RECORDS_FOR_BLOCK:
+    # 근거는 '내용 탓일 수 있는' 기록만(_evidence 주석). 그리고 실린 쪽·안 실린 쪽의 예측 점수가 실제로
+    # 갈릴 때만 블록을 낸다 — 갈리지 않는데 "낮은 클립과 닮은 건 피하라"고 시키면 잡음을 규칙으로 가르치는 셈이다.
+    usable = [r for r in usable if _evidence(r)]
+    signal = exposure_signal(usable)
+    if len(usable) < MIN_RECORDS_FOR_BLOCK or signal is None:
         return ""
 
     def _ratio(r: PerformanceRecord) -> Optional[float]:
@@ -193,6 +227,8 @@ def format_feedback_for_prompt(
         if r.retention_analysis:
             from src.retention import summarize
             perf += "·이탈: " + summarize(r.retention_analysis)
+        if r.seeded is not None:
+            perf += "·피드에 실림" if r.seeded else "·피드에 안 실림(구독자만 봄)"
         label = "" if r.rating == RATING_OK else f" = {RATING_LABELS.get(r.rating, r.rating)}"
         title = " ".join((r.title or "제목없음").split())
         hook = " ".join((r.hook_text or "").split())[:40]
@@ -200,25 +236,15 @@ def format_feedback_for_prompt(
         lines.append(f'- "{title}" [{pred} / 첫 문장 "{hook}"] → {perf}{label}{note}')
 
     lessons = []
-    # 예측이 실제를 갈랐는가: 예측 점수 상위 절반과 하위 절반의 실제 배수를 비교해 그대로 적는다(없는 교훈은 지어내지 않는다).
-    with_ratio = [r for r in usable if _ratio(r)]
-    if len(with_ratio) >= 6:
-        by_pred = sorted(with_ratio, key=lambda r: r.predicted_score or 0)
-        k = len(by_pred) // 2
-        lo, hi = by_pred[:k], by_pred[-k:]
-        lo_m = sum(_ratio(r) for r in lo) / len(lo)
-        hi_m = sum(_ratio(r) for r in hi) / len(hi)
-        if hi_m >= lo_m * 1.5:
-            cut = int(max(r.predicted_score or 0 for r in lo))
-            lessons.append(
-                f"- 예측 {cut}점 이하였던 클립은 실제로 평균 {lo_m:.1f}배, 그보다 높았던 클립은 평균 {hi_m:.1f}배였다 — "
-                "예측이 낮게 나온 결(첫 문장이 순서 표지·교리 선언·본문 설명)은 실제로도 초반에 넘겨졌다."
-            )
-        elif lo_m >= hi_m * 1.5:
-            lessons.append(
-                f"- 예측이 높았던 클립(평균 {hi_m:.1f}배)보다 낮았던 클립(평균 {lo_m:.1f}배)이 실제로 더 잘 됐다 — "
-                "지금 채점 기준이 이 채널과 거꾸로다. 위 사례에서 잘 된 쪽의 공통점을 다시 보라."
-            )
+    n_in, n_out, m_in, m_out = signal
+    if m_in > m_out:
+        lessons.append(
+            f"- 같은 시기에 올린 클립 중 쇼츠 피드에 실린 {n_in}개의 당시 예측은 평균 {m_in:.0f}점, 안 실린 {n_out}개는 "
+            f"평균 {m_out:.0f}점이었다 — 예측이 낮게 나온 결은 실제로도 초반에 넘겨졌다.")
+    else:
+        lessons.append(
+            f"- 같은 시기에 올린 클립 중 쇼츠 피드에 실린 {n_in}개의 당시 예측은 평균 {m_in:.0f}점인데, 안 실린 {n_out}개가 "
+            f"평균 {m_out:.0f}점으로 더 높았다 — 지금 채점 기준이 이 채널과 거꾸로다. 위 사례에서 잘 된 쪽의 공통점을 다시 보라.")
     ra = [r for r in usable if r.retention_analysis]
     leaky = [r for r in ra if (r.retention_analysis.get("hook_leak") or 0) >= 40]
     if leaky:

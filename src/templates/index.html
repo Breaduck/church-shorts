@@ -110,6 +110,18 @@ __BASE_STYLE__
   .dropzone-icon { width: 67px; height: 67px; font-size: 28px; margin-bottom: 15px; }
   .dropzone-text { font-size: 17px; }
   .dropzone-file { font-size: 16px; }
+  /* Claude API 키 입력(고급 옵션) — 흰 pill 버튼 + 그림자 */
+  .key-row { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
+  .key-row input { flex: 1 1 auto; min-width: 0; }
+  .key-btn {
+    flex: 0 0 auto; padding: 12px 22px; font-size: 14px; font-weight: 700; font-family: inherit;
+    border: none; border-radius: 999px; background: #fff; color: var(--text); cursor: pointer;
+    box-shadow: 0 2px 6px rgba(15,23,42,.08), 0 10px 26px rgba(15,23,42,.10);
+    transition: box-shadow .15s, transform .1s; white-space: nowrap;
+  }
+  .key-btn:hover { box-shadow: 0 3px 10px rgba(15,23,42,.10), 0 12px 30px rgba(15,23,42,.14); }
+  .key-btn:active { transform: scale(0.97); }
+  .key-status { margin-top: 8px; font-size: 13px; color: var(--text-muted); }
 </style>
 </head>
 <body>
@@ -142,6 +154,11 @@ __BASE_STYLE__
       <details class="adv">
         <summary>고급 옵션</summary>
         <textarea id="transcript" rows="5" placeholder="(선택) 자막 붙여넣기"></textarea>
+        <div class="key-row">
+          <input type="password" id="claudeKey" placeholder="Claude 접근 토큰 또는 API 키 (sk-ant-…)" autocomplete="off">
+          <button type="button" id="claudeKeySave" class="key-btn">저장</button>
+        </div>
+        <div class="key-status" id="claudeKeyStatus"></div>
       </details>
     </form>
   </div>
@@ -273,6 +290,27 @@ f.addEventListener('submit', async (e) => {
     submitBtn.disabled = false;
   }
 });
+</script>
+<script>
+// Claude API 키: 저장하면 이 PC에 Claude Code가 없어도 분석이 돈다. 키 자체는 서버가 다시 내려주지 않는다(가린 값만).
+(function () {
+  const input = document.getElementById('claudeKey');
+  const btn = document.getElementById('claudeKeySave');
+  const status = document.getElementById('claudeKeyStatus');
+  function show(d) {
+    if (d.error) { status.textContent = d.error; return; }
+    status.textContent = d.backend === 'api' ? (d.mode === 'proxy' ? 'Cloudflare에 둔 Claude API 키로 분석해요 (토큰 ' : 'Claude API로 분석해요 (') + d.masked + ')'
+      : d.backend === 'cli' ? '지금은 이 PC의 Claude Code 로그인으로 분석해요. 토큰이나 키를 넣으면 API로 바뀌어요.'
+      : 'Claude 접근 토큰이나 API 키가 필요해요 — 이 PC에는 Claude Code도 없어요.';
+  }
+  fetch('/claude_key').then(r => r.json()).then(show).catch(() => {});
+  btn.addEventListener('click', () => {
+    fetch('/claude_key', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: input.value.trim() }) })
+      .then(r => r.json()).then(d => { input.value = ''; show(d); })
+      .catch(() => { status.textContent = '저장하지 못했어요.'; });
+  });
+})();
 </script>
 </body>
 </html>

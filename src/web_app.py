@@ -11,6 +11,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -869,6 +870,28 @@ def _run_analyze_job(
 @app.route("/")
 def index():
     return render_template_string(INDEX_TEMPLATE)
+
+
+def _claude_backend_status() -> dict:
+    from src import claude_api
+    if claude_api.available():
+        return {"backend": "api", "mode": claude_api.mode(), "masked": claude_api.masked_key()}
+    return {"backend": "cli" if shutil.which("claude") else "none", "masked": ""}
+
+
+@app.route("/claude_key", methods=["GET", "POST"])
+def claude_key_route():
+    """Claude API 키 상태 조회·저장. 키 원문은 절대 내려보내지 않는다(가린 값만)."""
+    from src import claude_api
+    if request.method == "POST":
+        # 접근 토큰 없이 열린 외부 접속(터널)에서는 키를 바꾸지 못하게 한다 — 남의 키로 바꿔치기·삭제 방지.
+        if _is_remote_request() and not _ACCESS_TOKEN:
+            return jsonify({"error": "외부 접속에서는 API 키를 바꿀 수 없어요(편집기 PC에서 하거나 SHORTS_TOKEN을 설정하세요)."}), 403
+        key = str((request.get_json(silent=True) or {}).get("key") or "").strip()
+        if key and len(key) < 20:
+            return jsonify({"error": "값이 너무 짧아요. Claude API 키(sk-ant-…)나 접근 토큰을 통째로 붙여 넣어 주세요."}), 400
+        claude_api.save_api_key(key)
+    return jsonify(_claude_backend_status())
 
 
 @app.route("/analyze", methods=["POST"])

@@ -37,12 +37,16 @@ if errorlevel 1 (
 )
 
 REM Claude CLI가 없으면 AI 분석이 안 되므로 미리 알려준다(install.bat이 설치해 준다).
+REM 2026-12-28: Claude API 키(secrets\anthropic_api_key.txt 또는 ANTHROPIC_API_KEY)가 있으면 CLI 없이도 돈다.
+REM 둘 다 없어도 막지 않고 안내만 한다 - 편집기 첫 화면 '고급 옵션'에서 키를 넣을 수 있다.
 where claude >nul 2>&1
 if errorlevel 1 (
-  echo [!] Claude Code CLI not found.
-  echo     run install.bat first, then run  claude  once to log in.
-  pause
-  goto :eof
+  if not exist "secrets\anthropic_api_key.txt" (
+    if "%ANTHROPIC_API_KEY%"=="" (
+      echo [i] Claude Code CLI not found and no Claude API key saved.
+      echo     open the editor, click the advanced options, and paste your Claude API key.
+    )
+  )
 )
 
 REM 이미 편집기가 떠 있으면(5000 응답) 브라우저만 연다.
