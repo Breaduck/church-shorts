@@ -33,7 +33,9 @@ export async function onRequest({ request, env, params }) {
   if (!apiKey) return json(503, "Cloudflare에 Claude API 키 secret이 없어요.");
   if (!token) return json(503, "SHORTS_PROXY_TOKEN secret이 없어 중계를 닫아 뒀어요.");
 
-  const given = request.headers.get("x-api-key") || "";
+  // Anthropic SDK는 sk-ant- 로 시작하지 않는 값을 x-api-key가 아니라 Authorization: Bearer 로 보낸다(실측 2026-12-28).
+  const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const given = request.headers.get("x-api-key") || bearer;
   if (!given || !(await sameSecret(given, token))) return json(401, "접근 토큰이 올바르지 않아요.");
 
   const path = (Array.isArray(params.path) ? params.path : [params.path || ""]).join("/");
