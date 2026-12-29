@@ -1121,3 +1121,37 @@ def test_quiet_point_moves_only_to_clear_gaps():
     # 낱말 속 파열음 막힘(40ms)은 틈이 아니다
     lv2 = level([(1.0, 1.50), (1.54, 2.0)])
     assert quiet_point(lv2, 1.47, 0.05, 0.12, False) == 1.47
+
+
+def test_rhetorical_question_is_a_landing_not_an_open_end():
+    """2026-12-29 실측(nOUez83I-qY 둘째 편): 모델이 펀치로 찍은 "은혜로 사는 거 아니에요?" 뒤에 '질문으로 끝났으니
+    미완'이라며 "그러나 여전히 사람들은 … 자기 뜻을 따라서 산답니다."를 붙여 끝이 김빠졌다. 답을 품은 수사 의문문은
+    그 자체가 착지다. 진짜 질문("이거 아십니까?")은 여전히 답까지 늘린다."""
+    from src.sermon_cut import _enum_fix_seams, _enum_trim_tail, _is_rhetorical_question
+
+    for t in ("은혜로 사는 거 아니에요?", "그래도 마음이 지켜지던가요?", "우리가 계획해서 온 자가 어디 있습니까?",
+              "하나님이 오게 하신 거 아니야?", "청년 같은 노년이 있다고 하지 않습니까?"):
+        assert _is_rhetorical_question(t), t
+    for t in ("여러분 이거 아십니까?", "예수님이 뭐라고 하셨을까요?", "은혜로 사는 것입니다."):
+        assert not _is_rhetorical_question(t), t
+
+    sents = [
+        S(0, 0.0, 6.0, "하나님의 말씀을 따라가야 한계를 넘을 수 있습니다."),
+        S(1, 6.0, 12.0, "우리가 세상에 뜻이 있어서 왔습니까?"),
+        S(2, 12.0, 18.0, "하나님이 계획이 계셨던 것이고 보내신 이가 하나님이십니다."),
+        S(3, 18.0, 24.0, "눈을 뜨니까 오는 거 아니야?"),
+        S(4, 24.0, 30.0, "은혜로 사는 거 아니에요?"),
+        S(5, 30.0, 38.0, "그러나 여전히 사람들은 육신의 생각과 자기 뜻을 따라서 산답니다."),
+        S(6, 38.0, 44.0, "산답니다."),
+    ]
+    # 일반 컷: 모델이 끝으로 고른 수사 의문문에서 끝난다
+    cut, log = verify_and_fix({"core": 2, "start": 0, "end": 4}, sents, 15.0, 60.0, 90.0)
+    assert cut is not None and cut["end"] == 4, log
+    # 나열 컷: 펀치로 찍힌 수사 의문문 뒤로 늘리지 않고, 뒤에 붙은 부연은 걷어낸다
+    keep = _enum_fix_seams(set(range(0, 5)), [0], sents, 0, 6, [], punches={4})
+    assert max(keep) == 4
+    assert max(_enum_trim_tail(set(range(0, 6)), [0], {4}, sents, [])) == 4
+    # 진짜 질문으로 끝나면 예전처럼 답까지 늘린다
+    sents2 = sents[:3] + [S(3, 18.0, 24.0, "그러면 누가 보내셨습니까?"), S(4, 24.0, 30.0, "하나님이 보내셨습니다.")]
+    cut2, log2 = verify_and_fix({"core": 2, "start": 0, "end": 3}, sents2, 15.0, 60.0, 90.0)
+    assert cut2 is not None and cut2["end"] == 4, log2

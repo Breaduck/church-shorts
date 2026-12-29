@@ -17,7 +17,7 @@ from __future__ import annotations
 # Opus 5.6 주의: 생각을 끌 수 없고(effort로만 조절, 기본 medium) 조직의 30일 데이터 보관 설정이 필요하다.
 ANALYSIS_MODEL = "claude-opus-5-6"    # 하이라이트/찬양 선정 — 판단 품질 우선
 EXECUTION_MODEL = "claude-opus-5-6"   # 자막 줄 묶기·교정·영어 번역·가사 정리·제목·채점
-PREMIUM_MODEL = "claude-fable-5-1"    # 가장 비싸고 강한 모델. 사용자가 명시적으로 고를 때만.
+PREMIUM_MODEL = "claude-fable-5-2"    # 가장 비싸고 강한 모델. 사용자가 명시적으로 고를 때만.
 
 # UI가 모델을 지정해 보낼 때 허용할 값. 여기 없는 값은 무시하고 config 기본값을 쓴다
 # (임의 문자열이 그대로 CLI --model로 넘어가지 않게 하는 가드).
@@ -25,7 +25,7 @@ PREMIUM_MODEL = "claude-fable-5-1"    # 가장 비싸고 강한 모델. 사용�
 ALLOWED_MODELS = frozenset({
     ANALYSIS_MODEL, EXECUTION_MODEL, PREMIUM_MODEL,
     "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-6", "claude-sonnet-5", "claude-sonnet-5-5",
-    "claude-opus-4-8", "claude-sonnet-4-5", "claude-fable-5",  # 직전 세대(하위호환)
+    "claude-opus-4-8", "claude-sonnet-4-5", "claude-fable-5", "claude-fable-5-1",  # 직전 세대(하위호환)
 })
 
 

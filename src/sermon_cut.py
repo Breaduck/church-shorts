@@ -598,6 +598,21 @@ def _is_clean_start(text: str) -> bool:
     return True
 
 
+# 답을 품고 있는 수사 의문문("은혜로 사는 거 아니에요?", "마음이 지켜지던가요?", "계획해서 온 자가 어디 있습니까?").
+# _is_incomplete는 '질문으로 끝나면 답이 다음 문장에 있다'고 보고 끝을 뒤로 늘리는데, 이 모양은 답이 다음 문장에
+# 없다 — 그 자체가 펀치다. 2026-12-29 실측(nOUez83I-qY 둘째 편, 두 모델 모두): 모델이 펀치로 찍은
+# "은혜로 사는 거 아니에요?" 뒤에 "그러나 여전히 사람들은 육신의 생각과 자기 뜻을 따라서 산답니다."가 붙어
+# 반문으로 몰아간 끝이 김빠진 부연으로 바뀌었다(CY3XYY7Dj-U 셋째 편 "…지켜지던가요?"도 같은 모양).
+_RHETORICAL_Q = re.compile(
+    r"(아니(에요|예요|야|죠|지요|겠습니까|겠어요)|아닙니까|않(습니까|아요|나요|겠습니까|겠어요)|잖아요|던가요|"
+    r"어디\s*있(습니까|어요|겠습니까|겠어요))\s*\?$"
+)
+
+
+def _is_rhetorical_question(text: str) -> bool:
+    return bool(_RHETORICAL_Q.search(text.strip()))
+
+
 def _is_incomplete(text: str) -> bool:
     t = text.strip()
     if not t:
@@ -1109,8 +1124,10 @@ def verify_and_fix(
     while end > core and _FILLER_ONLY.match(sentences[end].text.strip()) and not re.search(r"아멘", sentences[end].text):
         log.append(f"end S{end} 추임새 제거 → S{end-1}"); end -= 1
     # (3) 끝이 미완(접속형·질문·쉼표)이면 착지까지 확장(최대 4문장, 상한 내)
+    #     단, 모델이 끝으로 고른 문장이 답을 품은 수사 의문문이면 그 자체가 착지다 — 늘리지 않는다.
     steps = 0
-    while _is_incomplete(sentences[end].text) and end + 1 < n and steps < 4:
+    while (_is_incomplete(sentences[end].text) and end + 1 < n and steps < 4
+           and not (end == model_end and _is_rhetorical_question(sentences[end].text))):
         if dur(start, end + 1) > hard_max_sec or span(start, end + 1) > max_span_sec:
             break
         log.append(f"end S{end} 미완 → S{end+1}"); end += 1; steps += 1
@@ -1748,6 +1765,7 @@ _ENUM_LAST = re.compile(
 )
 _ENUM_FIRST_FALLBACK = re.compile(r"^(?:>>\s*)?(?:자[,.]?\s+)?(먼저|우선)[,\s]")
 ENUM_BUDGET_SEC = 58.0          # 편당 60초 이내(렌더 무음 제거로 더 줄지만 여유를 둔다)
+ENUM_RIVAL_MARGIN = 5           # 나열 컷과 같은 대목을 쓴 일반 컷은 이만큼 더 높게 채점돼야 함께 남는다
 _ENUM_MAX_GAP_SEC = 900.0       # 항목 사이 최대 간격(대지 설교는 항목 하나가 10분을 넘기도 한다)
 # 2026-09-29 실신고 "나열 점프컷이 너무 에바(과하다)". 실측(IOSxqPI2nUc): 8분(S50~S131, 483초)짜리 2항목 나열을
 # **한 문장씩 7개**(7.5초마다 점프, 원본의 11%만 남음)로 떼어 53초를 만들었다 — "첫 번째는 ~하나님입니다 →
@@ -1864,6 +1882,10 @@ def _build_enum_prompt(
 3) 본 블록 **하나**(연속 20~40초, 5~12문장): 그 항목에서 가장 살아 있는 **장면 한 덩어리** — 청중에게 던지는 질문과
    답, "나는 ~해" 같은 대사 재연, 일상 예시, 반문. 블록 **안에서는 자르지 마라**: 앞 문장이 뒤 문장의 전제("무엇을
    듣느냐?" → "학교에서 선생님에게서 뭘 들으면…")인 경우가 많아 중간을 들어내면 뜻이 끊긴다.
+   그 장면은 **★표지가 말한 교훈을 보여 주는 장면**이어야 한다. 표지 바로 뒤에 붙여 들었을 때 "그래서 이 얘기를
+   하는구나"가 돼야지, "첫째는 약속을 믿어야 합니다" 뒤에 약속과 상관없는 딴 얘기가 나오면 안 된다. 범위 안에서 가장
+   웃긴·센 대목이 표지와 무관하면 **쓰지 마라**(그 대목은 다른 쇼츠가 따로 가져간다) — 표지와 이어지는 것 중 가장
+   살아 있는 것을 고른다.
    punch = 그 편에서 가장 센 문장. 블록은 펀치에서 끝낸다(펀치 뒤 부연은 자른다).
 4) landing(선택, 연속 1~5문장): 그 항목을 묶는 착지 — 결단·뒤집는 한 줄, 또는 "이렇게 물어보십시오. ~? ~? ~?"
    같은 질문 목록이면 **목록 끝까지**(축복 공식은 쓰지 마라). **영상의 마지막 문장은 landing이거나 punch여야 한다.**
@@ -1996,7 +2018,8 @@ def _enum_fix_seams(
                 return _is_incomplete(t) and (last or not t.endswith("?"))
 
             bt = sentences[b].text.strip()
-            if _open(bt):
+            # 모델이 펀치·착지로 찍은 수사 의문문은 답 없이 끝나는 게 아니라 그 자체가 끝이다(위 _RHETORICAL_Q).
+            if _open(bt) and not (b in anchors and _is_rhetorical_question(bt)):
                 nb = b
                 while nb - b < _ENUM_EXTEND_CAP and nb + 1 <= hi:
                     nb += 1
@@ -2282,7 +2305,8 @@ def _enum_trim_tail(
     if not inside:
         return keep
     e = max(inside)
-    if e >= b or any(e < m <= b for m in marks) or _is_incomplete(sentences[e].text.strip()):
+    et = sentences[e].text.strip()
+    if e >= b or any(e < m <= b for m in marks) or (_is_incomplete(et) and not _is_rhetorical_question(et)):
         return keep
     out = set(keep) - set(range(e + 1, b + 1))
     log.append(f"마지막 조각을 펀치/착지 S{e}에서 끝냄(S{e + 1}~S{b} 부연 걷어냄)")
@@ -2783,6 +2807,7 @@ def select_highlights_v2(
         print(f"[v2] 놓친 예화 되찾기 실패: {exc}", flush=True)
     # 나열형 교훈(첫째·둘째·셋째)은 무조건 한 컷(위 4-1). 일반 검증·필터·중복제거를 거치지 않고 맨 앞에 둔다.
     enum_logs: list[dict] = []
+    enum_rival: dict[int, int] = {}   # 일반 컷의 자리 → 같은 대목을 쓴 나열 컷의 자리(채점 뒤 판정)
     try:
         if on_progress:
             on_progress(0.70, "첫째·둘째·셋째 나열 교훈을 모으는 중...")
@@ -2805,10 +2830,19 @@ def select_highlights_v2(
             def _ov(a, b):
                 ka, kb = _kept(a), _kept(b)
                 return _dur(ka & kb) / max(1e-6, min(_dur(ka), _dur(kb)))
-            kept = [c for c in fixed if all(_ov(c, ec) < 0.3 for ec in enum_cuts)]
-            if len(kept) < len(fixed):
-                print(f"[v2] 나열 컷과 겹치는 일반 컷 {len(fixed) - len(kept)}개 제외", flush=True)
-            fixed = enum_cuts + kept
+            # 2026-12-29: 겹치는 일반 컷을 채점 **전에** 버리던 것을 채점 **뒤** 판정으로 바꿨다. 실측 2편×2모델 네 번의
+            # 실행 모두에서 일반 컷 1~3개가 29~58점짜리 나열 컷에 밀려 채점도 못 받고 사라졌다 — nOUez83I-qY는 그 설교에서
+            # 공감이 가장 큰 대목("안 주시면 안 감사해요? … 그때 김양하고 결혼했으면 어떡할 뻔했어 … 하나님의 계획은
+            # 후회함이 없어요", 끊김 없는 50초)이 '첫째: 하나님의 약속을 믿어야 합니다 →(6분 30초 건너뜀)→ 내 뜻대로 되면
+            # 망해요'라는 나열 컷에 흡수됐다. 나열 컷은 그대로 두고(무조건 한 편씩), 겹치는 일반 컷은 같이 채점해
+            # 나열 컷보다 분명히 높을 때만(ENUM_RIVAL_MARGIN) 함께 남긴다.
+            for j, c in enumerate(fixed):
+                best_ov, best_k = max((_ov(c, ec), k) for k, ec in enumerate(enum_cuts))
+                if best_ov >= 0.3:
+                    enum_rival[len(enum_cuts) + j] = best_k   # fixed = enum_cuts + 일반 컷: 자리 번호는 이후 안 바뀐다
+            if enum_rival:
+                print(f"[v2] 나열 컷과 겹치는 일반 컷 {len(enum_rival)}개 — 채점 뒤 나열 컷보다 높을 때만 남김", flush=True)
+            fixed = enum_cuts + fixed
     except QuotaExceededError:
         raise
     except Exception as exc:  # noqa: BLE001 - 나열 컷 실패로 일반 선정을 잃지 않는다
@@ -3044,4 +3078,18 @@ def select_highlights_v2(
             teaser_range=([round(sentences[c["teaser"][0]].start, 3), round(_sentence_cut_end(sentences, c["teaser"][1]), 3)]
                           if c.get("teaser") else []),
         ))
-    return clips
+    # 나열 컷과 같은 대목을 쓴 일반 컷: 나열 컷보다 분명히 높게 채점됐을 때만 남긴다(위 ENUM_RIVAL_MARGIN).
+    drop: set[int] = set()
+    for i, k in sorted(enum_rival.items()):
+        if not (0 <= i < len(clips) and 0 <= k < len(clips)):
+            continue
+        c = fixed[i]
+        mine, theirs = int(clips[i].score), int(clips[k].score)
+        if mine >= theirs + ENUM_RIVAL_MARGIN:
+            print(f"[v2] 클립 {i} S{c['start']}~S{c['end']}: 나열 {fixed[k].get('enum_index')}편과 같은 대목이지만 "
+                  f"{mine}점 > {theirs}점 — 함께 남김", flush=True)
+        else:
+            drop.add(i)
+            print(f"[v2] 클립 {i} S{c['start']}~S{c['end']}: 나열 {fixed[k].get('enum_index')}편과 겹침"
+                  f"({mine}점 ≤ {theirs}점+{ENUM_RIVAL_MARGIN}) — 제외", flush=True)
+    return [cl for i, cl in enumerate(clips) if i not in drop]
