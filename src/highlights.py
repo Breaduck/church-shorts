@@ -30,6 +30,7 @@ from src.lyrics_bugs import clean_lyric_lines, fetch_lyrics_from_bugs, normalize
 from src.scoring import compute_scores
 from src.transcribe import Transcript
 from src.fsutil import atomic_write_text
+from src.title_benchmark import LIKES_10K_TITLES
 
 
 class QuotaExceededError(RuntimeError):
@@ -594,6 +595,9 @@ def build_title_prompt(items: list[dict]) -> str:
             f"- 클립 대사 전문:\n{it.get('excerpt') or '-'}\n"
         )
     clips_text = "\n".join(blocks)
+    # 좋아요 1만+ 제목 전체(2026-12-29 "다 학습하고 … 그런 식으로 만들어"): 규칙 요약만 주면 모델이 규칙을 틀로 찍어낸다.
+    # 실제 제목을 통째로 읽혀 문형·말투·길이감을 몸에 붙이게 한다. 입력 길이는 호출 시간에 영향이 없다(시간 ≈ 출력량).
+    bench_text = "\n".join(f"- {t} ({k / 10:.1f}만)" for k, t in LIKES_10K_TITLES)
     return f"""너는 한국 교회 쇼츠 제목 카피라이터다. 아래 각 클립에 대해 **보자마자 누르게 되는 제목 5개**를 뽑는다.
 세로 영상 맨 위에 클립 내내 고정되는 훅이다.
 
@@ -639,6 +643,13 @@ def build_title_prompt(items: list[dict]) -> str:
 공통 구조: **[내 상황/내 집단] + [구체 약속 또는 뒤집기] + [답은 숨김]**, 그리고 **사람이 말하듯** 쓴다(설교 제목처럼 쓰지 않는다).
 길이 공백 제외 12~18자(중앙값 15). 남 얘기 0개. 교리 용어 거의 0개. 부제 0개.
 
+## 본보기 전체 — 좋아요 1만 개 이상을 받은 한국 말씀 쇼츠 제목 {len(LIKES_10K_TITLES)}개 (괄호: 좋아요 수)
+**먼저 이 목록을 처음부터 끝까지 읽어라.** 규칙보다 이 목록이 우선이다. 문형·말투·길이감·어디서 말을 끊는지를 익히고,
+네가 쓰는 제목이 **이 목록 사이에 끼워 넣어도 티가 안 나야** 한다.
+단 **문형과 말투만 빌린다** — 낱말·상황·장면은 반드시 그 클립의 대사에서 가져온다. 목록의 제목을 그대로 옮기거나
+낱말 한두 개만 바꾼 것은 실패다(그 클립의 내용이 아니게 된다).
+{bench_text}
+
 ## 패자 — 이 결이면 폐기
 - **설교 제목식 명사구**: "삶으로 증명하는 믿음", "사람의 시선보다 주님의 시선", "본향을 향한 신앙인의 자세" — 주보에 실릴 제목이면 실패다
 - 추상 교리: "진정한 '회개'의 의미", "기다림과 믿음의 상관 관계", "영적인 원리", "하늘의 권능은 언제 임하는가"
@@ -682,7 +693,9 @@ def build_title_prompt(items: list[dict]) -> str:
 1. 클립이 다루는 **시청자의 지금 상황**(감정 한 단어 + 구체 장면)과 **클립이 주는 것**(기도/관점/한 가지 행동)을 한 줄로.
 2. 장치 ①~⑫로 10개 드래프트. ①②③은 반드시 각 1개 이상.
 3. 각 드래프트 검사: 답이 숨겨졌나 / 내 상황인가(남 얘기 아님) / 클립 고유 구체물이 있나 / 말하듯 읽히나 / 패자 결(설교 제목식 명사구·추상 교리·탐구 질문·범용·요약·부제)인가.
-4. 살아남은 것 중 서로 다른 장치 5개. **1등(title)은 ① 또는 ②** — 두 연구 모두에서 최상위다. 단 클립에 ⑨(통념을 뒤집는 육성)가 또렷이 있으면 그것을 1등으로 올려도 된다.
+4. 살아남은 것마다 **본보기 목록에서 가장 닮은 제목 하나**를 짚어 나란히 놓고 본다. 닮은 제목을 못 찾겠거나(=1만+에 없는 결),
+   나란히 놓으니 내 것이 더 길고 딱딱하고 설명조면 고쳐 쓴다.
+   그다음 서로 다른 장치 5개를 고른다. **1등(title)은 ① 또는 ②** — 두 연구 모두에서 최상위다. 단 클립에 ⑨(통념을 뒤집는 육성)가 또렷이 있으면 그것을 1등으로 올려도 된다.
    정답지 옆에 놓아 밀리면 바꿔라.
 5. **꼬리를 클립마다 바꿔라.** 전체 클립의 1등 제목을 나란히 놓았을 때 같은 꼬리가 3번 넘게 나오면 안 된다
    (때 / 다면 / 사람에게 / 하는 방법 / 는 법 / 하는 기도 / 하는 실수 / 먼저인 것 / ~라는 이유 / ~나요? / 육성 한마디를 섞는다).
@@ -695,7 +708,7 @@ def build_title_prompt(items: list[dict]) -> str:
 다른 설명 없이 아래 JSON 배열만 출력하라 (```json 코드블록). 클립 index마다 정확히 하나씩.
 ```json
 [
-  {{"index": 0, "title": "1등 제목", "title_candidates": ["2등", "3등", "4등", "5등"]}}
+  {{"index": 0, "title": "1등 제목", "like": "1등이 문형을 빌린 본보기 제목", "title_candidates": ["2등", "3등", "4등", "5등"]}}
 ]
 ```
 """
@@ -714,7 +727,8 @@ _TITLE_WIN_GROUPS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     ("착각·실수·오해", re.compile(r"착각|실수|오해")),                                                      # 8% vs 4%
     ("되받아치기·직접 묻기", re.compile(r"다고요|냐고요|라고요|이요\?|나요\?|던데요\?")),                     # 4% vs 1%, 8% vs 5%
     # 조회수 연구(2026-10-27, 30만+ vs 10~15만)에서만 이긴 것 — 좋아요에선 차이가 없어 한 묶음 1점으로만 친다.
-    ("숫자·우선순위·이유", re.compile(r"\d|한 ?가지|세 ?가지|한 ?문장|한 ?마디|먼저인|이유")),
+    # 숫자는 '몇 가지' 약속만 센다: 우리 클립의 숫자는 대개 남의 나이·연도("86세", "17년 전", "8개월")라 약속이 아니다.
+    ("숫자·우선순위·이유", re.compile(r"\d ?가지|[한두세네] ?가지|한 ?문장|한 ?마디|먼저인|이유")),
 )
 # 저조작 쪽 신호: 탐구·한숨 질문(왜·어떻게·무엇 2% vs 6%), 범용 콜아웃, 추상 교리 꼬리, 부제 이어붙이기(2% vs 10%).
 # 2026-12-29 수정: 예전엔 물음표·'~마세요/~하세요'를 통째로 감점했으나, 좋아요 1만+에는 직접 묻기("~나요?")와
@@ -743,6 +757,66 @@ def title_signal_score(title: str) -> int:
     if len(re.sub(r"\s", "", t)) > TITLE_MAX_CHARS:
         score -= 1
     return score
+
+
+_TITLE_TAILS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("상황", re.compile(r"(때|땐|다면|라면|에게|전에)$")),
+    ("방법", re.compile(r"(방법|법|비결)$")),
+    ("이유", re.compile(r"이유$")),
+    ("것", re.compile(r"것$")),
+    ("사람", re.compile(r"(사람|성도|크리스천|그리스도인)들?$")),
+    ("착각", re.compile(r"(착각|실수|오해)$")),
+    ("기도", re.compile(r"기도$")),
+)
+TITLE_TAIL_CAP_SITUATION = 0.4   # 한 설교의 1등 제목 중 '~때/~다면/~에게' 꼴 상한. 1만+ 전체에선 21%, 가장 센 신호라 넉넉히 준다.
+TITLE_TAIL_CAP_OTHER = 0.25      # 그 밖의 꼬리(방법·이유·것·사람…) 상한
+
+
+def title_tail(title: str) -> str:
+    """제목이 어떤 꼴로 끝나는지(상황/방법/이유/것/사람/착각/기도/질문/말/명사)."""
+    raw = (title or "").replace("\n", " ").strip()
+    t = re.sub(r"[!?.…\"”’'\s]+$", "", raw)
+    for name, rx in _TITLE_TAILS:
+        if rx.search(t):
+            return name
+    if raw.rstrip("\"”’' ").endswith("?"):
+        return "질문"
+    return "말" if re.search(r"(요|다)$", t) else "명사"
+
+
+def balance_title_tails(pools: list[list[str]], order: list[int] | None = None) -> list[str]:
+    """한 설교에서 나온 클립들의 1등 제목이 같은 꼴로 몰리지 않게 고른다. pools[i] = 클립 i의 [1등, 2등, …].
+
+    실측(2026-12-29): 좋아요 1만+ 목록을 통째로 읽히자 모델이 23개 중 19개를 '~때/~다면'으로 뽑았다. 상황 호명이
+    가장 센 신호인 건 맞지만(1만+의 21%), 한 채널 피드가 전부 '~할 때'면 서로를 가린다. order 순(보통 점수 높은 순)
+    으로 먼저 고르게 하고, 어떤 꼬리가 상한을 넘으면 그 클립은 후보 중 다른 꼬리(신호 점수 높은 것 우선)로 바꾼다.
+    바꿀 후보가 없으면 그대로 둔다."""
+    n = len(pools)
+    caps = {"상황": max(2, int(n * TITLE_TAIL_CAP_SITUATION + 0.999))}
+    cap_other = max(2, int(n * TITLE_TAIL_CAP_OTHER + 0.999))
+    used: dict[str, int] = {}
+    out = [p[0] if p else "" for p in pools]
+    for i in (order if order is not None else range(n)):
+        pool = pools[i]
+        if not pool:
+            continue
+        pick = pool[0]
+        tail = title_tail(pick)
+        if used.get(tail, 0) >= caps.get(tail, cap_other):
+            alts = [t for t in pool[1:] if used.get(title_tail(t), 0) < caps.get(title_tail(t), cap_other)]
+            if alts:
+                pick = max(alts, key=lambda t: (title_signal_score(t), -pool.index(t)))
+                tail = title_tail(pick)
+        used[tail] = used.get(tail, 0) + 1
+        out[i] = pick
+    return out
+
+
+def _title_key(t: str) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", t or "")
+
+
+_BENCH_KEYS = frozenset(_title_key(t) for _, t in LIKES_10K_TITLES)
 
 
 def refine_titles(
@@ -776,7 +850,7 @@ def refine_titles(
         prompt, model=model, thinking_tokens=thinking_tokens,
         timeout_sec=timeout_sec, on_progress=on_progress, max_clips=len(clips),
     )
-    replaced = 0
+    pools: dict[int, list[str]] = {}
     for r in raw:
         try:
             idx = int(r.get("index"))
@@ -786,15 +860,27 @@ def refine_titles(
             continue
         title = str(r.get("title", "")).strip()
         cands = [str(t).strip() for t in (r.get("title_candidates") or []) if str(t).strip()]
-        if not title:
+        # 본보기 제목을 그대로 옮긴 것은 그 클립의 제목이 아니다 — 후보에서 빼고, 1등이 그랬으면 다음 후보로 내린다.
+        pool = []
+        for t in [title] + cands:
+            if t and _title_key(t) not in _BENCH_KEYS and t not in pool:
+                pool.append(t)
+        if not pool:
             continue
-        c = clips[idx]
-        # 1등 보정: 모델의 1등에 승자 신호(상황 호명·숫자·우선순위어·감정어…)가 없고 후보에 더 강한 게 있으면 바꾼다.
-        pool = [title] + cands
+        if r.get("like"):
+            print(f"[highlights] 제목 {idx}: '{pool[0]}' ← 본보기 '{str(r.get('like'))[:40]}'", flush=True)
+        # 1등 보정: 모델의 1등보다 승자 신호(상황 호명·방법·기도·감정어…)가 더 많은 후보가 있으면 그것을 앞으로.
         best = max(pool, key=lambda t: (title_signal_score(t), -pool.index(t)))
-        if best != title and title_signal_score(best) > title_signal_score(title):
-            cands = [t for t in pool if t != best]
-            title = best
+        if best != pool[0] and title_signal_score(best) > title_signal_score(pool[0]):
+            pool = [best] + [t for t in pool if t != best]
+        pools[idx] = pool
+    # 꼬리 균형: 점수 높은 클립부터 고르게 하고, 같은 꼴이 몰리면 뒤 클립을 다른 꼴 후보로 바꾼다.
+    idxs = sorted(pools, key=lambda i: -(clips[i].score or 0))
+    picked = balance_title_tails([pools[i] for i in idxs])
+    replaced = 0
+    for idx, title in zip(idxs, picked):
+        c = clips[idx]
+        cands = [t for t in pools[idx] if t != title]
         # 초안 제목도 후보 꼬리에 남겨 사용자가 편집기에서 비교·복구할 수 있게 한다.
         old = [c.title] + list(c.title_candidates or [])
         # 벤치마크식(핵심 문장 그대로) 제목도 후보에 남긴다 — 별도 패스가 열린 고리로만 뽑아도

@@ -1236,3 +1236,41 @@ def test_title_signals_follow_10k_likes_study():
     p = build_title_prompt([{"index": 0, "excerpt": "대사"}])
     for must in ("좋아요", "상황 호명", "방법·법 약속", "사람 유형 지목", "되받아치기", "설교 제목식 명사구", "꼬리를 클립마다 바꿔라"):
         assert must in p, must
+
+
+def test_titles_learn_full_10k_list_and_do_not_pile_on_one_ending():
+    """2026-12-29 "그거를 우리거에도 학습해서 그런 식으로 만들어": 좋아요 1만+ 제목 전체를 제목 단계가 통째로 읽는다.
+    그러자 모델이 23개 중 19개를 '~때/~다면'으로 뽑았다 — 한 설교의 제목이 한 꼴로 몰리지 않게 코드가 고른다.
+    본보기 제목을 그대로 옮긴 것은 그 클립의 제목이 아니므로 버린다."""
+    from src.highlights import (_BENCH_KEYS, _title_key, balance_title_tails, build_title_prompt, title_signal_score,
+                                title_tail)
+    from src.title_benchmark import LIKES_10K_TITLES
+
+    assert len(LIKES_10K_TITLES) >= 100 and all(k >= 10 for k, _ in LIKES_10K_TITLES)
+    p = build_title_prompt([{"index": 0, "excerpt": "대사"}])
+    assert all(t in p for _, t in LIKES_10K_TITLES)          # 전부 읽힌다
+    assert _title_key("복수하고 싶은 사람이 있을 때!") in _BENCH_KEYS  # 그대로 옮긴 것은 걸러진다
+    assert _title_key("끼어드는 차에 욱하는 사람에게") not in _BENCH_KEYS
+
+    assert [title_tail(t) for t in ("복수하고 싶은 사람이 있을 때", "교회에 불만이 있다면", "늘 불안한 사람에게",
+                                    "끄떡없는 방법", "막막한 강을 건너는 법", "자꾸 읽으라는 이유", "먼저인 것",
+                                    "눈을 뜨고 기도하는 성도", "가장 많이 하는 착각", "반드시 해야 하는 기도",
+                                    "화나는 사람이 있나요?", "자존감은 여기에서 나옵니다", "삶으로 증명하는 믿음")] == [
+        "상황", "상황", "상황", "방법", "방법", "이유", "것", "사람", "착각", "기도", "질문", "말", "명사"]
+
+    # 클립 5개가 전부 '~때'를 1등으로 냈다 — 상한(5개면 2개)까지만 두고, 나머지는 다른 꼴 후보로 바꾼다
+    pools = [
+        ["후회가 밀려올 때", "후회를 감사로 바꾸는 방법"],
+        ["나이가 걸림돌 같을 때", "나이 앞에서 하는 기도"],
+        ["시험 전날 막막할 때", "시험 전날 본당에 앉은 성도"],
+        ["하나님 뜻을 모를 때", "하나님 뜻을 몰라도 가는 법"],
+        ["비가 지겨울 때"],                                    # 바꿀 후보가 없으면 그대로 둔다
+    ]
+    out = balance_title_tails(pools)
+    assert out[:2] == ["후회가 밀려올 때", "나이가 걸림돌 같을 때"]
+    assert out[2] == "시험 전날 본당에 앉은 성도" and out[3] == "하나님 뜻을 몰라도 가는 법"
+    assert out[4] == "비가 지겨울 때"
+    # 몰리지 않았으면 손대지 않는다
+    assert balance_title_tails([["a일 때", "b하는 방법"], ["c하는 방법", "d일 때"]]) == ["a일 때", "c하는 방법"]
+    # 남의 나이·연도 같은 숫자는 약속이 아니다 — '몇 가지'만 센다
+    assert title_signal_score("86세 노인의 고백") == 0 and title_signal_score("기억할 3가지") == 1
