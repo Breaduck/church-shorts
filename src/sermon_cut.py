@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 
 from src.highlights import Clip, QuotaExceededError, _as_str_list, _invoke_claude_json
@@ -2730,6 +2731,7 @@ def select_highlights_v2(
     refine_pass: bool = True,
     refine_thinking_tokens: int = 4096,
     score_extra_block: str = "",
+    repair_with_model: bool = False,
 ) -> list[Clip]:
     """max_span_sec: 점프컷(skip)을 들어내기 전 원본 구간의 상한. 남는 길이는 hard_max_duration_sec 이내여야 한다.
     debug_path가 있으면 1차 원시 컷·검증 로그·병합 결과를 JSON으로 남긴다(선정 품질 불만이
@@ -2744,6 +2746,23 @@ def select_highlights_v2(
             if on_progress:
                 on_progress(lo + (hi - lo) * max(0.0, min(1.0, frac)), msg)
         return f
+
+    # --- 나열 컷은 전사본만 있으면 되므로 1차 패스와 **동시에** 돌린다(2026-12-29). 예전엔 1차→정밀→되찾기 뒤에 줄 서서
+    # 기다렸다 — 실측(nOUez83I-qY, 호출 합계 127초) 중 19초가 그 대기였다. 결과는 아래 원래 자리에서 받아 쓴다.
+    # 호출 수·토큰은 그대로라 비용과 한도 소진은 같다. 1차가 실패해 함수가 끝나면 이 스레드는 버려진다(daemon).
+    enum_box: dict = {}
+
+    def _enum_job() -> None:
+        try:
+            enum_box["result"] = build_enumeration_cuts(
+                sentences, model=model, budget=min(ENUM_BUDGET_SEC, float(max_duration_sec) - 2.0),
+                hard_max_sec=float(hard_max_duration_sec),
+            )
+        except BaseException as exc:  # noqa: BLE001 - 원래 자리에서 다시 던지거나 기록한다
+            enum_box["error"] = exc
+
+    enum_thread = threading.Thread(target=_enum_job, daemon=True, name="v2-enum-cuts")
+    enum_thread.start()
 
     # --- 1차: 명제 지도 + 컷
     prompt1 = build_thesis_cut_prompt(
@@ -2818,10 +2837,10 @@ def select_highlights_v2(
     try:
         if on_progress:
             on_progress(0.70, "첫째·둘째·셋째 나열 교훈을 모으는 중...")
-        enum_cuts, enum_logs = build_enumeration_cuts(
-            sentences, model=model, budget=min(ENUM_BUDGET_SEC, float(max_duration_sec) - 2.0),
-            hard_max_sec=float(hard_max_duration_sec),
-        )
+        enum_thread.join()   # 위에서 1차 패스와 동시에 시작해 둔 호출 — 보통 이미 끝나 있다
+        if "error" in enum_box:
+            raise enum_box["error"]
+        enum_cuts, enum_logs = enum_box.get("result") or ([], [])
         if enum_cuts:
             # 일반 컷이 같은 첫째·둘째 구간을 잡았으면 쇼츠 두 개가 겹쳐 나온다 → 나열 컷과 30% 이상 겹치는 일반 컷은 뺀다.
             # 겹침은 **실제로 남기는 문장**으로 잰다(2026-11-17 실측 ZxqNWy2N6FY): 나열 컷은 점프컷이라 원본 구간이
@@ -2936,18 +2955,22 @@ def select_highlights_v2(
         if on_progress:
             on_progress(0.98, "이해가 막히는 컷을 다시 다듬는 중...")
         try:
-            subs = [{**fixed[i], "_issue": str(scored[i].get("confusing") or "설정이 빠져 이해가 어렵다")} for i in bad]
-            repaired, _ = refine_cuts(
-                subs, sentences, model=model, thinking_tokens=refine_thinking_tokens,
-                min_sec=min_duration_sec, max_sec=max_duration_sec, hard_max_sec=hard_max_duration_sec,
-                max_span_sec=max_span_sec,
-            )
-
             def _sig(c: dict):
                 return (int(c["start"]), int(c["end"]), tuple(_skips_of(c)))
 
             bad_set = set(bad)
-            changed = [(i, rc) for i, rc in zip(bad, repaired) if _sig(rc) != _sig(fixed[i])]
+            changed: list[tuple[int, dict]] = []
+            # 모델에게 다시 고쳐 달라는 호출은 기본으로 끈다(2026-12-29). 실측 4회(nOUez83I-qY Opus 2회·Fable 1회 +
+            # 2026-11-16 기록) 모두 모델은 "고칠 게 없다"로 답해 채택된 적이 없는데 호출 하나가 20~25초를 썼다.
+            # 실제로 이해도를 올린 건 아래에서 규칙으로 만드는 후보들이다. highlights.repair_with_model: true로 되살린다.
+            if repair_with_model:
+                subs = [{**fixed[i], "_issue": str(scored[i].get("confusing") or "설정이 빠져 이해가 어렵다")} for i in bad]
+                repaired, _ = refine_cuts(
+                    subs, sentences, model=model, thinking_tokens=refine_thinking_tokens,
+                    min_sec=min_duration_sec, max_sec=max_duration_sec, hard_max_sec=hard_max_duration_sec,
+                    max_span_sec=max_span_sec,
+                )
+                changed = [(i, rc) for i, rc in zip(bad, repaired) if _sig(rc) != _sig(fixed[i])]
             # 모델이 "고칠 게 없다"고 해도(실측 2편 모두 그랬다) 후보를 직접 만든다: 막히는 이유는 거의 언제나
             # '앞 설정이 없다' 아니면 '가운데를 들어냈다'이므로, 앞 2·4문장을 붙인 것과 들어낸 자리를 되살린 것을
             # 길이 상한 안에서 만들어 같은 채점기로 다시 재고, 이해도가 가장 높은 것을 고른다.

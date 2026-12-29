@@ -1749,6 +1749,8 @@ def analyze(
                     # 2차 정밀 패스(2026-11-06): 컷마다 앞뒤 문장만 다시 보고 시작·끝·이음새 확인(호출 1회 추가)
                     refine_pass=bool(h.get("refine_pass", True)),
                     refine_thinking_tokens=int(h.get("refine_thinking_tokens", 4096)),
+                    # 이해도 수선에서 모델에게 다시 고쳐 달라는 호출(20~25초). 채택된 적이 없어 기본은 끔(2026-12-29).
+                    repair_with_model=bool(h.get("repair_with_model", False)),
                 )
             except QuotaExceededError:
                 # 한도 소진은 폴백 대상이 아니다. v1을 또 부르면 확정 실패할 CLI 호출을
