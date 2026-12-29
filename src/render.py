@@ -154,9 +154,16 @@ def _combine_keep(
     clip_start: float,
     user_keep_abs: list | None,
     silence_keep_rel: list[tuple[float, float]] | None,
+    fps: float | None = None,
 ) -> list[tuple[float, float]] | None:
     """사용자 분할·삭제(keep_ranges, 절대초)와 무음 제거(상대초)를 합쳐 최종 '남길 구간'(상대초)을 만든다.
-    전체(0~duration) 한 조각이면 None을 반환해 select 필터 없는 빠른 경로를 탄다."""
+    전체(0~duration) 한 조각이면 None을 반환해 select 필터 없는 빠른 경로를 탄다.
+
+    fps가 주어지면 모든 경계를 **프레임 격자**(1/fps의 배수)에 맞춘다(2026-12-29). 예전엔 0.01초 격자였는데
+    영상(select)은 프레임 단위(30fps면 33ms), 소리(aselect)는 오디오 프레임 단위(1024샘플≈21ms)로 따로 잘려
+    이음새마다 영상·소리 길이가 최대 한 프레임씩 어긋났고, 쉼 조이기까지 켜지면 한 클립에 이음새가 5~10곳이라
+    뒤로 갈수록 입 모양과 소리가 벌어졌다. 조각 길이가 프레임의 정수 배면 영상은 정확히 그 프레임 수,
+    소리는 같은 길이(atrim, 샘플 단위)라 누적 오차가 0이다."""
     if user_keep_abs:
         user_rel = [
             (max(0.0, float(s) - clip_start), min(duration, float(e) - clip_start))
@@ -175,7 +182,89 @@ def _combine_keep(
         return None  # 통째로 남김 = 자를 것 없음(빠른 경로)
     # select 식은 소수 2자리로 찍히는데 자막 리매핑·afade·효과음은 이 값을 원래 정밀도로 써서 컷마다
     # 최대 5ms씩 어긋남이 쌓였다 → 여기서 한 번 반올림해 모두가 같은 값을 쓰게 한다.
+    if fps and fps > 1:
+        last = int(duration * fps + 1e-6)   # 마지막 온전한 프레임 경계(이 너머엔 영상 프레임이 없다)
+        out: list[tuple[float, float]] = []
+        for s, e in combined:
+            a, b = min(last, int(round(s * fps))), min(last, int(round(e * fps)))
+            if b - a < 2:                   # 두 프레임도 안 되는 파편은 화면만 튄다
+                continue
+            if out and a <= out[-1][1]:     # 격자에 맞추다 붙은 조각은 합친다
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        if not out or (len(out) == 1 and out[0][0] == 0 and out[0][1] >= last):
+            return None
+        return [(round(a / fps, 5), round(b / fps, 5)) for a, b in out]
     return [(round(s, 2), round(e, 2)) for s, e in combined]
+
+
+# 이음새(점프컷·쉼 조이기)에서 소리를 그대로 맞붙이면 파형이 불연속이라 '틱' 소리가 나고 숨·잔향이 뚝 끊긴다.
+# 조각마다 이 길이만큼 아주 짧게 줄였다 키워 이음새를 닫는다(사람 귀엔 컷으로만 들린다). 길이는 그대로라 싱크 불변.
+SEAM_FADE_SEC = 0.012
+CLIP_FADE_IN_SEC = 0.015       # 클립 첫머리도 잡음 한가운데서 시작하므로 같은 이유로 아주 짧게 연다
+END_FADE_MIN_SEC = 0.12        # 말끝 바로 뒤에 여유가 없을 때의 최소 끝 페이드(틱 방지용)
+
+
+def _video_select_expr(keep_segments: list[tuple[float, float]]) -> str:
+    """영상 select 식. 반열린 구간 [s, e) — between(양끝 포함)은 격자에 맞춘 조각마다 한 프레임씩 더 뽑는다."""
+    return "+".join(f"gte(t,{s:.5f})*lt(t,{e:.5f})" for s, e in keep_segments)
+
+
+def _audio_keep_filter(keep_segments: list[tuple[float, float]], seam_fade: float = SEAM_FADE_SEC) -> str:
+    """남길 구간만 샘플 단위로 잘라(atrim) 이어 붙이는 오디오 필터그래프(입력 1·출력 1이라 -af에 그대로 쓴다).
+    이음새에 닿는 쪽 가장자리만 seam_fade초 페이드 — 클립 맨 앞·맨 끝은 건드리지 않는다(끝 페이드는 따로 건다)."""
+    n = len(keep_segments)
+
+    def _chain(k: int, s: float, e: float) -> str:
+        ln = e - s
+        f = min(seam_fade, ln / 4)
+        parts = [f"atrim=start={s:.5f}:end={e:.5f}", "asetpts=PTS-STARTPTS"]
+        if f > 0.001 and k > 0:
+            parts.append(f"afade=t=in:st=0:d={f:.4f}")
+        if f > 0.001 and k < n - 1:
+            parts.append(f"afade=t=out:st={max(0.0, ln - f):.5f}:d={f:.4f}")
+        return ",".join(parts)
+
+    if n == 1:
+        return _chain(0, *keep_segments[0])
+    heads = "".join(f"[ks{k}]" for k in range(n))
+    body = ";".join(f"[ks{k}]{_chain(k, s, e)}[kt{k}]" for k, (s, e) in enumerate(keep_segments))
+    tails = "".join(f"[kt{k}]" for k in range(n))
+    return f"asplit={n}{heads};{body};{tails}concat=n={n}:v=0:a=1"
+
+
+def speech_tail_sec(segments: list, clip_start: float, clip_end: float) -> float | None:
+    """클립의 마지막 말이 끝난 뒤 클립 끝까지 남은 길이(초). 단어 시각이 없으면 None.
+    단어 끝은 다음 단어 시작을 넘지 않게 본다(자동자막의 늘어진 끝 시각 방지)."""
+    words = sorted(
+        (w for s in (segments or []) for w in (getattr(s, "words", None) or [])
+         if (getattr(w, "text", "") or "").strip() and clip_start - 0.5 <= w.start < clip_end + 3.0),
+        key=lambda w: w.start,
+    )
+    last = None
+    for i, w in enumerate(words):
+        if w.start >= clip_end - 0.05:
+            break
+        end = float(w.end)
+        if i + 1 < len(words):
+            end = min(end, float(words[i + 1].start))
+        last = min(end, clip_end)
+    if last is None:
+        return None
+    return max(0.0, clip_end - last)
+
+
+def end_fade_sec(fade_cfg: float, tail: float | None) -> float:
+    """끝 소리 페이드 길이. 예전엔 무조건 마지막 0.6초에 걸었는데, 클립 끝이 '마지막 단어 끝 + 0.25초 이내'라
+    페이드의 대부분이 **결론 문장의 마지막 어절 위**에 얹혀 말끝이 사그라들었다("…몰라." "…정당화시켜요."가
+    먹힘 — 끊는 타이밍이 어색하다는 신고의 끝 쪽 원인). 이제 말이 끝난 뒤 남은 여유(tail)에만 건다:
+    여유가 있으면 그만큼(설정값 이내), 여유가 없으면 틱만 막는 0.12초."""
+    if fade_cfg <= 0:
+        return 0.0
+    if tail is None:
+        return min(fade_cfg, 0.25)
+    return max(min(END_FADE_MIN_SEC, fade_cfg), min(fade_cfg, tail))
 
 
 def _vertical_transform(background_mode: str, resolution: tuple[int, int], pad_color: str = "white") -> str:
@@ -1042,6 +1131,28 @@ def _render_clip(
     output_path = final_output_path.with_suffix(".rendering.mp4")
     output_path.unlink(missing_ok=True)
     resolution = tuple(render_cfg.get("resolution", [1080, 1920]))
+    # 컷 경계를 실제 소리의 틈에 맞춘다(src/cut_snap.py). 굽는 동안만 쓰는 사본에 적용하고 clips.json엔 저장하지
+    # 않는다 — 다시 구워도 같은 입력에서 같은 결과가 나오고, 편집기의 구간 값이 구울 때마다 흘러가지 않는다.
+    # 사용자가 직접 자른 클립·찬양·티저는 건드리지 않는다.
+    if (
+        (render_cfg.get("acoustic_snap") or {}).get("enabled", True)
+        and not render_cfg.get("_teaser_pass")
+        and not getattr(clip, "trimmed", False)
+        and getattr(clip, "clip_type", "sermon") != "praise"
+    ):
+        try:
+            from src.cut_snap import snap_clip_to_quiet
+
+            _ns, _ne, _nk = snap_clip_to_quiet(video_path, clip)
+            _ok = [list(map(float, r)) for r in (getattr(clip, "keep_ranges", None) or [])]
+            if (_ns, _ne) != (float(clip.start), float(clip.end)) or (_nk and _nk != _ok):
+                print(f"[render] 소리 틈 스냅: {clip.start:.2f}~{clip.end:.2f} {_ok} -> {_ns:.2f}~{_ne:.2f} {_nk}", flush=True)
+                clip = copy.copy(clip)
+                clip.start, clip.end = _ns, _ne
+                if _nk:
+                    clip.keep_ranges = _nk
+        except Exception:  # noqa: BLE001 - 스냅 실패는 원래 경계로 굽는다
+            traceback.print_exc()
     duration = clip.end - clip.start
     render_cfg = _effective_render_cfg(clip, render_cfg)
 
@@ -1070,8 +1181,9 @@ def _render_clip(
     # 자막 타임스탬프도 똑같이 압축해서 리매핑하지 않으면 뒤로 갈수록 자막이 밀린다.
     silence_keep = _build_keep_segments(duration, silences, keep_gap) if silences else None
     # 확인 팝업에서 분할·삭제한 구간(keep_ranges)이 있으면 무음 제거와 합쳐 최종 남길 구간을 만든다.
+    source_fps = _probe_fps(video_path)
     keep_segments = _combine_keep(
-        duration, clip.start, getattr(clip, "keep_ranges", None) or None, silence_keep
+        duration, clip.start, getattr(clip, "keep_ranges", None) or None, silence_keep, fps=source_fps
     )
 
     is_card = render_cfg.get("background_mode", "blur") == "card"
@@ -1117,8 +1229,8 @@ def _render_clip(
     select_expr = None
     audio_filter = None
     if keep_segments:
-        select_expr = "+".join(f"between(t,{s:.2f},{e:.2f})" for s, e in keep_segments)
-        audio_filter = f"aselect='{select_expr}',asetpts=N/SR/TB"
+        select_expr = _video_select_expr(keep_segments)
+        audio_filter = _audio_keep_filter(keep_segments)
 
     cmd = [
         "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -1135,7 +1247,11 @@ def _render_clip(
     # 끝 소리 페이드아웃: 본 영상이 끝나고 로고(아웃트로)로 넘어갈 때 소리가 뚝 끊기지 않게
     # 마지막 구간을 부드럽게 줄인다(사용자 요청, 2026-09-03). 무음 여운(end_pad) 시작 직전에
     # 걸어서, 말끝 → 페이드 → 무음 여운 → 로고로 자연스럽게 이어진다.
-    fade_d = float(render_cfg.get("end_audio_fade_sec", 0.6) or 0.0)
+    # 끝 페이드는 '말이 끝난 뒤 남은 여유'에만 건다(end_fade_sec 주석). 티저는 호출부가 준 짧은 값 그대로.
+    fade_cfg = float(render_cfg.get("end_audio_fade_sec", 0.6) or 0.0)
+    fade_d = fade_cfg if render_cfg.get("_teaser_pass") else end_fade_sec(
+        fade_cfg, speech_tail_sec(segments, clip.start, clip.end)
+    )
     content_dur = (
         sum(e - s for s, e in keep_segments) if keep_segments else warped_dur
     )
@@ -1143,12 +1259,12 @@ def _render_clip(
         f"afade=t=out:st={max(0.0, content_dur - fade_d):.3f}:d={fade_d:.3f}"
         if fade_d > 0 else None
     )
+    afade_in_af = f"afade=t=in:st=0:d={CLIP_FADE_IN_SEC}"
 
     def _join_af(base: str | None) -> list[str]:
-        chain = ",".join(p for p in (base, afade_af, apad_af) if p)
+        chain = ",".join(p for p in (base, afade_in_af, afade_af, apad_af) if p)
         return ["-af", chain] if chain else []
 
-    source_fps = _probe_fps(video_path)
     # 얼굴 추적 팬 표현식(cover 크롭용): 켜져 있고 cover일 때만 계산한다. 실패/저검출이면
     # 빈 문자열 → 중앙 크롭 폴백(기존 동작). select(무음 제거)로 시간축이 바뀌면 팬 시각이
     # 어긋나므로 keep_segments가 있으면 적용하지 않는다(안전).
@@ -1190,7 +1306,7 @@ def _render_clip(
         if warp_active:
             # 오디오도 초반 f초만 k배(atempo, 피치 유지) 후 나머지와 concat → afade/apad 적용.
             f, k = hook_speedup
-            a_post = ",".join(p for p in (afade_af, apad_af) if p)
+            a_post = ",".join(p for p in (afade_in_af, afade_af, apad_af) if p)
             afx = (
                 f"[0:a]atrim=0:{f},asetpts=PTS-STARTPTS,atempo={k}[hsa0];"
                 f"[0:a]atrim=start={f},asetpts=PTS-STARTPTS[hsa1];"

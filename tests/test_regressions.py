@@ -1043,3 +1043,81 @@ def test_start_snap_does_not_pull_back_across_untranscribed_gap():
     # 공백 없는 보통 문장은 예전처럼 문장 시작으로 당긴다
     normal = [seg([(100.0, 100.5, "그런데"), (100.5, 101.0, "여러분"), (101.0, 101.6, "보세요.")])]
     assert abs(_snap_clip_start_to_sentence(SimpleNamespace(start=100.8, end=140.0), normal) - 99.95) < 0.01
+
+
+# ───────────────────────── 컷 타이밍 (2026-12-29 "끊는 타이밍이 어색") ─────────────────────────
+
+def test_combine_keep_snaps_to_frame_grid():
+    """이음새 경계는 프레임 격자에 맞춘다 — 영상(프레임 단위)과 소리(샘플 단위)가 조각마다 같은 길이여야
+    이음새가 많은 클립(점프컷+쉼 조이기)에서 입 모양과 소리가 벌어지지 않는다(합성 실측: 이음새 7곳에 40ms)."""
+    out = _combine_keep(130.0, 10.0, [[10.137, 17.613], [23.351, 31.079]], None, fps=30.0)
+    for s, e in out:
+        assert abs(s * 30 - round(s * 30)) < 1e-3 and abs(e * 30 - round(e * 30)) < 1e-3
+    assert abs(out[0][1] - out[0][0] - 7.4667) < 0.02
+    # 전체 한 조각이면 여전히 None(빠른 경로), fps 없이 부르면 예전 0.01초 격자
+    assert _combine_keep(30.0, 100.0, [[100.0, 130.0]], None, fps=30.0) is None
+    assert _combine_keep(30.0, 100.0, [[105.0, 115.0], [120.0, 125.0]], None) == [(5.0, 15.0), (20.0, 25.0)]
+
+
+def test_audio_keep_filter_fades_only_at_seams():
+    """소리는 조각마다 atrim으로 자르고 이음새에 닿는 가장자리만 아주 짧게 페이드한다(그대로 맞붙이면 '틱').
+    클립 맨 앞·맨 끝 가장자리는 여기서 건드리지 않는다."""
+    from src.render import _audio_keep_filter, _video_select_expr
+
+    f = _audio_keep_filter([(0.0, 5.0), (8.0, 12.0), (20.0, 26.0)])
+    chains = f.split(";")
+    assert chains[0] == "asplit=3[ks0][ks1][ks2]" and chains[-1].endswith("concat=n=3:v=0:a=1")
+    assert "afade=t=in" not in chains[1] and "afade=t=out" in chains[1]      # 첫 조각: 끝만
+    assert "afade=t=in" in chains[2] and "afade=t=out" in chains[2]          # 가운데: 양쪽
+    assert "afade=t=in" in chains[3] and "afade=t=out" not in chains[3]      # 마지막 조각: 앞만
+    assert _audio_keep_filter([(1.0, 5.0)]) == "atrim=start=1.00000:end=5.00000,asetpts=PTS-STARTPTS"
+    # 영상은 반열린 구간(between은 양끝 포함이라 조각마다 한 프레임씩 더 뽑는다)
+    assert _video_select_expr([(0.0, 5.0), (8.0, 12.0)]) == "gte(t,0.00000)*lt(t,5.00000)+gte(t,8.00000)*lt(t,12.00000)"
+
+
+def test_end_fade_does_not_cover_last_word():
+    """끝 페이드는 마지막 말이 끝난 뒤의 여유에만 건다. 예전엔 무조건 0.6초라 '…몰라.'의 말끝이 사그라들었다."""
+    from src.render import end_fade_sec, speech_tail_sec
+    from src.transcribe import Segment, Word
+
+    ws = [Word(start=100.0, end=100.6, text="난"), Word(start=100.6, end=101.2, text="너를"),
+          Word(start=101.2, end=101.9, text="몰라."), Word(start=102.6, end=103.0, text="그러면")]
+    seg = Segment(start=100.0, end=103.0, text="난 너를 몰라. 그러면", words=ws)
+    tail = speech_tail_sec([seg], 90.0, 102.15)          # 마지막 말 끝 101.9 → 여유 0.25초
+    assert abs(tail - 0.25) < 1e-6
+    assert abs(end_fade_sec(0.6, tail) - 0.25) < 1e-6     # 페이드는 여유만큼만
+    assert end_fade_sec(0.6, 0.0) == 0.12                 # 여유가 없으면 틱만 막는다
+    assert end_fade_sec(0.6, 2.0) == 0.6                  # 여유가 길면 설정값
+    assert end_fade_sec(0.0, 0.3) == 0.0
+    # 자동자막처럼 단어 끝이 다음 단어 위로 늘어져 있어도 다음 단어 시작에서 끝난 것으로 본다
+    ws2 = [Word(start=100.0, end=104.0, text="몰라."), Word(start=101.0, end=105.0, text="그러면")]
+    assert abs(speech_tail_sec([Segment(start=100.0, end=105.0, text="", words=ws2)], 90.0, 101.0) - 0.0) < 1e-6
+    assert speech_tail_sec([], 0.0, 10.0) is None
+
+
+def test_quiet_point_moves_only_to_clear_gaps():
+    """소리 틈 스냅: 말 위에 놓인 경계만 가까운 틈으로 옮기고, 이미 틈이거나 틈이 없으면 그대로 둔다."""
+    import numpy as np
+    from src.cut_snap import HOP_SEC, WIN_SEC, quiet_point
+
+    def level(spans, total=4.0):   # spans 안은 말(-20dB), 밖은 조용(-60dB)
+        n = int(total / HOP_SEC)
+        lv = np.full(n, -60.0, dtype=np.float32)
+        for a, b in spans:
+            lv[int((a - WIN_SEC / 2) / HOP_SEC): int((b - WIN_SEC / 2) / HOP_SEC)] = -20.0
+        return lv
+
+    lv = level([(1.0, 1.6), (1.75, 2.4), (2.4, 3.0)])
+    # 시작이 말머리를 0.04초 먹음 → 직전 틈(1.60~1.75)의 끝 쪽으로
+    t = quiet_point(lv, 1.79, 0.12, 0.05, True)
+    assert 1.69 <= t <= 1.75
+    # 끝이 말끝보다 0.08초 이름 → 말끝 직후로
+    t = quiet_point(lv, 2.92, 0.05, 0.12, False)
+    assert 3.0 <= t <= 3.06
+    # 이미 틈에 서 있으면 그대로(다시 구워도 값이 흘러가지 않는다)
+    assert quiet_point(lv, 1.68, 0.12, 0.05, True) == 1.68
+    # 틈 없이 붙은 말 사이(2.40)는 옮길 곳이 없다
+    assert quiet_point(lv, 2.40, 0.05, 0.05, True) == 2.40
+    # 낱말 속 파열음 막힘(40ms)은 틈이 아니다
+    lv2 = level([(1.0, 1.50), (1.54, 2.0)])
+    assert quiet_point(lv2, 1.47, 0.05, 0.12, False) == 1.47
