@@ -1168,3 +1168,42 @@ def test_enum_rival_kept_only_when_clearly_better():
     assert enum_rival_drops([50, 50 + ENUM_RIVAL_MARGIN - 1], {1: 0}) == {1}
     assert enum_rival_drops([50, 50 + ENUM_RIVAL_MARGIN], {1: 0}) == set()
     assert enum_rival_drops(scores, {}) == set()
+
+
+def test_cold_open_variant_for_regular_cuts():
+    """2026-12-29 "원본이 재미없어도 재밌게": 센 한마디가 설정 뒤에 나오는 일반 컷은 그 한마디를 맨 앞에 미리 트는
+    후보를 만든다. 그 자체로 훅(질문·고백·말 걸기·반전)일 때만, 끝 문장(착지)은 미리 틀지 않고, 이미 앞쪽에
+    있으면 만들지 않는다. 채택은 채점이 한다 — 훅 +2·이해도 유지·총점 +3."""
+    from src.sermon_cut import cold_open_variant, cold_open_wins, score_text
+
+    sents = [
+        S(0, 0.0, 6.0, "17년 전입니다."),
+        S(1, 6.0, 14.0, "우리 교회가 땅을 사 놓고 건축을 하려고 기도를 하고 있었습니다."),
+        S(2, 14.0, 20.0, "회의를 하는데 어떤 분이 손을 들고 말했습니다."),
+        S(3, 20.0, 25.0, "저도 하나님의 뜻인지 아닌지 잘 모를 때가 많아요."),
+        S(4, 25.0, 33.0, "기도하면 하나님이 보여 주시고 그래서 순종할 때가 많습니다."),
+    ]
+    cut = {"core": 3, "start": 0, "end": 4, "skip": []}
+    v = cold_open_variant(cut, sents, 90.0)
+    assert v is not None and v["teaser"] == [3, 3]
+    assert score_text(v, sents).startswith("【맨 앞 미리보기】 저도 하나님의 뜻인지")
+    assert "▶ 17년 전입니다." in score_text(v, sents)
+    assert score_text(cut, sents).startswith("17년 전입니다.")
+    # 핵심 한마디가 이미 앞쪽(8초 안)에 있으면 미리 틀 이유가 없다
+    assert cold_open_variant({"core": 1, "start": 0, "end": 4, "skip": []}, sents, 90.0) is None
+    # 끝 문장(착지)은 미리 틀지 않는다 / 나열 컷·이미 티저가 있는 컷은 건드리지 않는다 / 길이 상한
+    assert cold_open_variant({"core": 4, "start": 0, "end": 4, "skip": []}, sents, 90.0) is None
+    assert cold_open_variant({**cut, "enum": True}, sents, 90.0) is None
+    assert cold_open_variant({**cut, "teaser": [3, 3]}, sents, 90.0) is None
+    assert cold_open_variant(cut, sents, 35.0) is None
+    # 훅이 아닌 서술문은 후보가 안 된다
+    plain = sents[:3] + [S(3, 20.0, 25.0, "하나님은 그 땅을 교회에 주셨습니다."), sents[4]]
+    assert cold_open_variant(cut, plain, 90.0) is None
+
+    base = {"core_score": 6, "hook": 3, "retention": 5, "emotion": 5, "relatability": 5, "payoff": 5,
+            "quotability": 5, "followable": 7}
+    assert cold_open_wins(base, {**base, "hook": 6})                      # 훅 +3, 이해도 유지
+    assert not cold_open_wins(base, {**base, "hook": 4})                  # 훅 +1뿐
+    assert not cold_open_wins(base, {**base, "hook": 6, "followable": 6})  # 이해도가 떨어지면 안 된다
+    base5 = {**base, "hook": 5}
+    assert not cold_open_wins(base5, {**base5, "hook": 7, "retention": 2})  # 훅은 올랐지만 총점이 안 오름

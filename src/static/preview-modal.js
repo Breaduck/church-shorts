@@ -169,6 +169,10 @@
     border: none; background: #fff; color: #1b64da; border-radius: 999px; cursor: pointer;
     box-shadow: 0 1px 4px rgba(0,0,0,.14); }
   .pv-tzplay { margin-left: auto; }
+  .pv-tzoff { flex: 0 0 auto; padding: 5px 12px; font-size: 12px; font-weight: 700; font-family: inherit;
+    border: none; background: #fff; color: #e02424; border-radius: 999px; cursor: pointer;
+    box-shadow: 0 1px 4px rgba(0,0,0,.14); }
+  .pv-tzsec.off .pv-tzrows, .pv-tzsec.off .pv-tzplay, .pv-tzsec.off .pv-tzadd { opacity: .35; pointer-events: none; }
   .pv-tzrows { display: flex; flex-direction: column; gap: 6px; }
   /* input[type=number]/[type=text]의 전역 width:100%(BASE_STYLE)보다 상위 명시도가
      필요해 .pv-caprow input.pv-cap-*로 부모+태그+클래스 조합을 쓴다(단일 클래스는 짐). */
@@ -296,7 +300,8 @@
       '    <div class="pv-tzsec" hidden>' +
       '      <div class="pv-tzhead"><b>맨 앞 티저 자막</b><span class="pv-tzlen"></span>' +
       '        <button type="button" class="pv-tzplay" title="맨 앞 티저 구간만 재생">▶ 티저 재생</button>' +
-      '        <button type="button" class="pv-tzadd">+ 줄</button></div>' +
+      '        <button type="button" class="pv-tzadd">+ 줄</button>' +
+      '        <button type="button" class="pv-tzoff" title="맨 앞에 미리 트는 한마디를 빼고 본편부터 시작합니다">티저 빼기</button></div>' +
       '      <div class="pv-tzrows"></div>' +
       '    </div>' +
       '    <div class="pv-caprows"></div>' +
@@ -537,11 +542,14 @@
     const teaser = (C.teaser_range && C.teaser_range.length >= 2 && C.teaser_range[1] > C.teaser_range[0])
       ? { s: C.teaser_range[0], e: C.teaser_range[1] } : null;
     let inTeaser = false, teaserOnly = false;
+    // 티저 빼기(2026-12-29): 일반 컷에도 콜드 오픈이 붙을 수 있게 되면서, 마음에 안 들면 팝업에서 바로 뺄 수 있어야 한다.
+    // 저장 전까지는 되살릴 수 있고, 뺀 채로 저장하면 그 클립의 티저가 지워진다.
+    let teaserOff = false;
     playBtn.addEventListener('click', () => {
       if (video.paused) {
         const inSeg = segs.some((sg) => video.currentTime >= sg.s - 0.05 && video.currentTime < sg.e - 0.05);
         const atStart = !inSeg || Math.abs(video.currentTime - segs[0].s) < 0.1;
-        if (teaser && atStart) { inTeaser = true; video.currentTime = teaser.s; }
+        if (teaser && !teaserOff && atStart) { inTeaser = true; video.currentTime = teaser.s; }
         else if (!inSeg) video.currentTime = segs[0].s;
         video.play(); playBtn.classList.add('hidden');
       }
@@ -821,6 +829,12 @@
         const rows = tzRowsBox.querySelectorAll('.pv-caprow');
         const s0 = rows.length ? (parseFloat(rows[rows.length - 1].querySelector('.pv-cap-end').value) || 0) : 0;
         addCapRow(s0, Math.min(teaser.e - teaser.s, s0 + 2), '', tzRowsBox);
+      });
+      $('.pv-tzoff').addEventListener('click', (e) => {
+        teaserOff = !teaserOff;
+        $('.pv-tzsec').classList.toggle('off', teaserOff);
+        e.target.textContent = teaserOff ? '티저 되살리기' : '티저 빼기';
+        $('.pv-tzlen').textContent = teaserOff ? '뺌 — 본편부터 시작' : '영상 맨 앞 ' + (teaser.e - teaser.s).toFixed(1) + '초';
       });
       $('.pv-tzplay').addEventListener('click', () => {
         inTeaser = true; teaserOnly = true;
@@ -1383,7 +1397,8 @@
       payload.caption_karaoke = capKaraoke;
       payload.caption_highlights = capHighlights;
       payload.caption_overrides_en = capOverridesEn;
-      if (teaser) { payload.teaser_range = [teaser.s, teaser.e]; payload.teaser_captions = collectTeaserCaptions(); }
+      if (teaser && teaserOff) { payload.teaser_range = []; payload.teaser_captions = []; }
+      else if (teaser) { payload.teaser_range = [teaser.s, teaser.e]; payload.teaser_captions = collectTeaserCaptions(); }
       payload.playback_speed = parseFloat(speedSel.value) || 1;
       const outS = segs[0].s, outE = segs[segs.length - 1].e;
       // 저장된 조각(keep_ranges)과 비교한다 — 예전엔 조각이 2개 이상이면 무조건 '바뀜'이라 선정이 만든

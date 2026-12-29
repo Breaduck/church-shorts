@@ -1654,7 +1654,7 @@ def build_score_prompt(items: list[dict], extra_block: str = "") -> str:
     blocks = []
     for it in items:
         blocks.append(
-            f"### 클립 {it['index']} ({it['duration']:.0f}초, appeal={it['appeal']})\n"
+            f"### 클립 {it['index']}{' (변형)' if it.get('variant') else ''} ({it['duration']:.0f}초, appeal={it['appeal']})\n"
             f"핵심 문장: {it['core_line']}\n대사 전문:\n{it['text']}\n"
         )
     return f"""너는 교회 쇼츠 편집자다. 아래 클립들은 이미 경계가 확정된 쇼츠 후보다(각각 설교자의 실제 대사 전문).
@@ -1686,8 +1686,16 @@ quotability(스샷 떠 공유할 한 문장 — 그 줄만 떼어도 뜻이 서�
 5 이하면 confusing에 막히는 지점을 한 줄로. **대사는 자동 받아쓰기라 오탈자가 많다('해속장'=해수욕장, '보정'=보증) —
 화면 자막은 따로 정확히 다시 받아쓰니 오탈자·뭉개진 낱말, 그리고 사실관계의 정확성(연도·몇 대 대통령)은 이해도에서 깎지 마라.
 소리 내어 읽었을 때 뜻이 통하는지만 본다.**
+**`【맨 앞 미리보기】 … ▶`**: 영상 맨 앞에 미리 한 번 틀어 주는 한마디(콜드 오픈)다. 시청자가 처음 듣는 말은 이것이므로
+**hook은 이 한마디로 매긴다.** `▶` 뒤가 본편이고 그 한마디는 본편 제자리에서 한 번 더 나온다. 미리 들었을 때 무슨 말인지
+모르겠거나, 결말을 다 말해 버려 끝까지 볼 이유가 사라지거나, 본편 첫 문장과 이어 듣기 어색하면 retention·followable에서 깎아라.
+같은 클립이 미리보기가 있는 것과 없는 것 두 번 나올 수 있다 — 서로 비교하지 말고 각각 그 대사 그대로 매겨라.
+(변형)이라고 표시된 클립은 점수 축과 followable·confusing만 출력한다(title·insight·caption·hashtags·keywords 생략).
 title = 핵심 문장을 벤치마크 스타일로 다듬은 15~20자 구어체 한 줄(예: "기도하는 사람은 오염되지 않습니다").
-insight = 이 클립이 시청자 삶의 어떤 문제에 어떻게 닿는가 한 줄. caption = 훅 한 문장. hashtags 3개.
+insight = 이 클립이 시청자 삶의 어떤 문제에 어떻게 닿는가 한 줄. hashtags 3개.
+caption = 게시글 두 줄(줄바꿈 \\n으로 구분). 첫 줄은 훅 한 문장. 둘째 줄은 **시청자가 댓글에 자기 얘기를 한 줄 쓰고 싶어지는
+질문** — 이 클립 내용에서만 나올 수 있는 구체적인 질문("여러분은 '그때 안 돼서 다행이었다' 싶은 일이 있나요?")이어야 하고,
+"여러분은 어떠신가요?"·"은혜 받으셨나요?" 같은 아무 영상에나 붙는 말, 예/아니오로 끝나는 질문, 훈계조는 쓰지 않는다.
 keywords = 이 클립에 실제 등장하는 고유명사(성경 인물·지명·용어) 3~5개를 **올바른 철자**로(자막 정밀 전사의 철자
 힌트로 쓴다. 전사본에 틀리게 적혀 있어도 바르게).
 {extra}
@@ -2638,6 +2646,70 @@ def _echo_keys(text: str) -> set[str]:
     return {st[:2] for st in _content_stems(text) if len(st) >= 2} - _ECHO_GENERIC_KEYS
 
 
+# 일반 컷의 콜드 오픈(2026-12-29 "원본이 재미없어도 재밌게"). 벤치마크의 차이는 편집 기교가 아니라 첫 문장에서 났다
+# (좋아요 1만+ 12개 중 7개가 공감 고백·호명·도발로 시작, 하위 채널은 3/3이 명제 선언·설정으로 시작). 그런데 이
+# 설교자의 센 한마디는 거의 언제나 설정 **뒤**에 나온다 — 실측 2편 22컷의 hook 중앙값 5, 일반 컷 첫 문장이
+# "17년 전입니다." "그런데 건기 때는 …" "어떤 사람이 사업을 하면서 …". 시작 문장을 뒤로 옮기면 설정이 빠져 이해가
+# 막히므로(이해도 관문), 나열 컷에서 쓰던 콜드 오픈을 일반 컷에도 **후보로** 만든다: 핵심 한마디를 맨 앞에 미리 한 번
+# 틀고 본편은 그대로. 채택은 채점이 한다 — 원래 컷과 나란히 재서 훅이 분명히 오르고 이해도가 안 떨어질 때만.
+_COLD_OPEN_MIN_LEAD_SEC = 8.0   # 핵심 한마디가 이보다 일찍 나오면 미리 틀 이유가 없다
+COLD_OPEN_MIN_HOOK_GAIN = 2     # 훅이 이만큼은 올라야 채택
+COLD_OPEN_MIN_SCORE_GAIN = 3    # 총점도 이만큼은 올라야 채택(같은 문장이 두 번 나오는 값을 치른다)
+
+
+def cold_open_variant(cut: dict, sentences: list[Sentence], hard_max_sec: float) -> dict | None:
+    """일반 컷에 콜드 오픈(teaser)을 붙인 후보. 핵심 문장(±1문장)이 그 자체로 훅일 때만(_enum_teaser 검증:
+    질문·고백·말 걸기·반전, 지시어·접속어·성경 인물 이름·안 끝난 문장 제외). 못 만들면 None."""
+    if cut.get("enum") or cut.get("teaser") or cut.get("echo_setup"):
+        return None
+    try:
+        start, end, core = int(cut["start"]), int(cut["end"]), int(cut["core"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    skips = _skips_of(cut)
+    kept: list[int] = [i for a, b in kept_runs(start, end, skips) for i in range(a, b + 1)]
+    kept_set = set(kept)
+    if core not in kept_set:
+        return None
+    eff = _eff_dur(sentences, start, end, skips)
+    for a, b in ((core, core), (core, core + 1), (core - 1, core)):
+        if a not in kept_set or b not in kept_set or b >= end:   # 끝 문장(착지)을 미리 틀면 결말을 다 말해 버린다
+            continue
+        lead = sum(max(0.0, sentences[i].end - sentences[i].start) for i in kept if i < a)
+        if lead < _COLD_OPEN_MIN_LEAD_SEC:
+            continue
+        t = _enum_teaser(set(range(a, b + 1)), sentences, [])
+        if t is None:
+            continue
+        t_dur = _sentence_cut_end(sentences, t[1]) - sentences[t[0]].start
+        if eff + t_dur > float(hard_max_sec):
+            continue
+        return {**cut, "teaser": [t[0], t[1]]}
+    return None
+
+
+def cold_open_wins(orig: dict, variant: dict) -> bool:
+    """콜드 오픈 후보의 채점(variant)이 원래 컷(orig)보다 분명히 나은가: 훅 +2 이상, 이해도는 그대로 이상, 총점 +3 이상."""
+    ho, hv = _num(orig.get("hook")), _num(variant.get("hook"))
+    if ho is None or hv is None or hv < ho + COLD_OPEN_MIN_HOOK_GAIN:
+        return False
+    if (_num(variant.get("followable")) or 0) < (_num(orig.get("followable")) or 0):
+        return False
+    return compute_scores(variant)["score"] >= compute_scores(orig)["score"] + COLD_OPEN_MIN_SCORE_GAIN
+
+
+def score_text(cut: dict, sentences: list[Sentence]) -> str:
+    """채점기에 보여 줄 '실제로 들리는 대사'. 점프컷으로 들어낸 자리는 ' … ', 콜드 오픈은 맨 앞에 따로 표시한다
+    (예전엔 나열 컷의 티저가 채점 대사에 없어서, 실제 영상은 질문으로 여는데 훅은 "첫째는 …" 표지로 매겨졌다)."""
+    runs = kept_runs(int(cut["start"]), int(cut["end"]), _skips_of(cut))
+    body = " … ".join(" ".join(x.text for x in sentences[a: b + 1]) for a, b in runs)
+    tz = cut.get("teaser")
+    if tz:
+        head = " ".join(x.text for x in sentences[int(tz[0]): int(tz[1]) + 1])
+        return f"【맨 앞 미리보기】 {head} ▶ {body}"
+    return body
+
+
 def echo_setup_variant(cut: dict, sentences: list[Sentence], hard_max_sec: float) -> dict | None:
     """펀치 대목의 드문 낱말이 컷보다 앞에서 먼저 나온 블록을 앞에 붙이고 사이를 들어낸 후보. 없으면 None.
 
@@ -2893,27 +2965,40 @@ def select_highlights_v2(
         return []
 
     # --- 2차: 실제 대사 채점
+    def _tz_dur(c: dict) -> float:
+        tz = c.get("teaser")
+        return (_sentence_cut_end(sentences, int(tz[1])) - sentences[int(tz[0])].start) if tz else 0.0
+
     items = []
     for i, c in enumerate(fixed):
-        runs = kept_runs(c["start"], c["end"], _skips_of(c))
-        # 점프컷으로 들어낸 문장은 채점 대상에서도 뺀다(실제로 들리는 대사만). 이음새는 ' … '로 표시.
-        text = " … ".join(" ".join(x.text for x in sentences[a: b + 1]) for a, b in runs)
+        # 점프컷으로 들어낸 문장은 채점 대상에서도 뺀다(실제로 들리는 대사만). 이음새는 ' … ', 콜드 오픈은 맨 앞에 표시.
         items.append({
-            "index": i, "duration": _eff_dur(sentences, c["start"], c["end"], _skips_of(c)),
-            "appeal": c.get("appeal", ""), "core_line": sentences[c["core"]].text, "text": text,
+            "index": i, "duration": _eff_dur(sentences, c["start"], c["end"], _skips_of(c)) + _tz_dur(c),
+            "appeal": c.get("appeal", ""), "core_line": sentences[c["core"]].text, "text": score_text(c, sentences),
         })
     # --- 앞 사정 붙이기 후보: 원래 컷과 같은 호출에서 나란히 채점해 더 나을 때만 바꾼다(아래).
     echo_variants: list[tuple[int, dict]] = []
     for i, c in enumerate(fixed):
         v = echo_setup_variant(c, sentences, hard_max_duration_sec)
         if v is not None:
-            runs = kept_runs(v["start"], v["end"], _skips_of(v))
             items.append({
-                "index": len(items), "duration": _eff_dur(sentences, v["start"], v["end"], _skips_of(v)),
+                "index": len(items), "duration": _eff_dur(sentences, v["start"], v["end"], _skips_of(v)) + _tz_dur(v),
                 "appeal": v.get("appeal", ""), "core_line": sentences[v["core"]].text,
-                "text": " … ".join(" ".join(x.text for x in sentences[a: b + 1]) for a, b in runs),
+                "text": score_text(v, sentences),
             })
             echo_variants.append((i, v))
+    # --- 콜드 오픈 후보(일반 컷): 핵심 한마디를 맨 앞에 미리 트는 판. 같은 호출에서 원래 컷과 나란히 채점한다(점수 축만).
+    cold_variants: list[tuple[int, dict]] = []
+    cold_base = len(items)
+    for i, c in enumerate(fixed):
+        v = cold_open_variant(c, sentences, hard_max_duration_sec)
+        if v is not None:
+            items.append({
+                "index": len(items), "variant": True,
+                "duration": _eff_dur(sentences, v["start"], v["end"], _skips_of(v)) + _tz_dur(v),
+                "appeal": v.get("appeal", ""), "core_line": sentences[v["core"]].text, "text": score_text(v, sentences),
+            })
+            cold_variants.append((i, v))
     if on_progress:
         on_progress(0.72, "확정된 구간을 채점하는 중...")
     scored: dict[int, dict] = {}
@@ -2946,6 +3031,25 @@ def select_highlights_v2(
         else:
             print(f"[v2] 앞 사정 붙이기 클립 {i}: 후보 S{v['start']}~ 채택 안 함 "
                   f"(이해도 {fo:.0f}→{fv:.0f}, 합 {_tot(ro):.0f}→{_tot(rv):.0f})", flush=True)
+
+    # 콜드 오픈 후보: 훅이 분명히 오르고 이해도가 안 떨어지고 총점도 오를 때만 채택(cold_open_wins). 앞 사정 붙이기가
+    # 이미 채택된 컷은 건드리지 않는다(그 판은 시작이 달라져 이 후보의 채점이 맞지 않는다).
+    for k, (i, v) in enumerate(cold_variants):
+        rv, ro = scored.pop(cold_base + k, None), scored.get(i)
+        if not rv or not ro or fixed[i].get("echo_setup"):
+            continue
+        tz_txt = sentences[v["teaser"][0]].text[:28]
+        ho, hv = _num(ro.get("hook")) or 0, _num(rv.get("hook")) or 0
+        if cold_open_wins(ro, rv):
+            print(f"[v2] 콜드 오픈 클립 {i}: '{tz_txt}'를 맨 앞에 (훅 {ho:.0f}→{hv:.0f}, "
+                  f"{compute_scores(ro)['score']}→{compute_scores(rv)['score']}점)", flush=True)
+            fixed[i] = v
+            scored[i] = {**ro, **{x: rv[x] for x in ("core_score", "followable", "confusing", *VIRAL_WEIGHTS) if x in rv},
+                         "index": i}
+            fixed[i]["why"] = (str(fixed[i].get("why", "")).strip()
+                               + f" ▶ 핵심 한마디를 맨 앞에 미리 틉니다(훅 {ho:.0f}→{hv:.0f})").strip()
+        else:
+            print(f"[v2] 콜드 오픈 클립 {i}: 후보 '{tz_txt}' 채택 안 함 (훅 {ho:.0f}→{hv:.0f})", flush=True)
 
     # --- 이해도 수선(2026-11-16): 처음 보는 눈(채점)이 "여기서 막힌다"고 한 컷은 그 지점을 정밀 패스에 돌려줘 한 번 고치게
     # 하고, 고친 컷만 다시 채점해 이해도가 오르면 받아들인다. 관문 탈락 컷이 있을 때만 호출 2회가 더 든다.
@@ -3007,11 +3111,10 @@ def select_highlights_v2(
             if changed:
                 items2 = []
                 for k, (i, rc) in enumerate(changed):
-                    runs = kept_runs(rc["start"], rc["end"], _skips_of(rc))
                     items2.append({
-                        "index": k, "duration": _eff_dur(sentences, rc["start"], rc["end"], _skips_of(rc)),
+                        "index": k, "duration": _eff_dur(sentences, rc["start"], rc["end"], _skips_of(rc)) + _tz_dur(rc),
                         "appeal": rc.get("appeal", ""), "core_line": sentences[rc["core"]].text,
-                        "text": " … ".join(" ".join(x.text for x in sentences[a: b + 1]) for a, b in runs),
+                        "text": score_text(rc, sentences),
                     })
                 raw2 = _invoke_claude_json(
                     build_score_prompt(items2, score_extra_block), model=score_model,

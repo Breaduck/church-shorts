@@ -2061,7 +2061,11 @@ def _save_clip_position_locked(clips_path: Path, idx: int):
             })
         clip.free_texts = sorted(_ft, key=lambda o: (o["track"], o["start"]))
     # 맨 앞 콜드 오픈 티저: 팝업이 정밀 단어 시각에 맞춘 구간(원래 구간 ±2초 안, 0.5~15초만 받음).
-    if "teaser_range" in body and getattr(clip, "teaser_range", None):
+    if "teaser_range" in body and getattr(clip, "teaser_range", None) and not (body.get("teaser_range") or []):
+        # 팝업의 '티저 빼기': 빈 구간이 오면 콜드 오픈을 지운다(자막도 함께) — 본편부터 시작하는 영상이 된다.
+        clip.teaser_range = []
+        clip.teaser_captions = []
+    elif "teaser_range" in body and getattr(clip, "teaser_range", None):
         try:
             _a, _b = (float(x) for x in (body.get("teaser_range") or [])[:2])
             _oa, _ob = (float(x) for x in clip.teaser_range[:2])
