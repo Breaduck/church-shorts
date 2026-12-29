@@ -2346,6 +2346,13 @@ def _enum_drop_read_cues(keep: set[int], m: int, rb: int, sentences: list[Senten
 _ORDINAL_KO = ["첫째", "둘째", "셋째", "넷째", "다섯째"]
 
 
+def enum_rival_drops(scores: list[int], enum_rival: dict[int, int], margin: int = ENUM_RIVAL_MARGIN) -> set[int]:
+    """나열 컷과 같은 대목을 쓴 일반 컷 가운데 버릴 자리 번호. enum_rival: 일반 컷 자리 → 겹치는 나열 컷 자리.
+    일반 컷이 나열 컷보다 margin 이상 높게 채점됐을 때만 남기고, 나열 컷은 언제나 남는다."""
+    return {i for i, k in enum_rival.items()
+            if 0 <= i < len(scores) and 0 <= k < len(scores) and scores[i] < scores[k] + margin}
+
+
 def build_enumeration_cuts(
     sentences: list[Sentence], model: str = "", thinking_tokens: int = 4096,
     timeout_sec: int = 600, budget: float = ENUM_BUDGET_SEC, max_groups: int = 2,
@@ -3079,17 +3086,18 @@ def select_highlights_v2(
                           if c.get("teaser") else []),
         ))
     # 나열 컷과 같은 대목을 쓴 일반 컷: 나열 컷보다 분명히 높게 채점됐을 때만 남긴다(위 ENUM_RIVAL_MARGIN).
-    drop: set[int] = set()
+    drop = enum_rival_drops([int(cl.score) for cl in clips], enum_rival)
     for i, k in sorted(enum_rival.items()):
         if not (0 <= i < len(clips) and 0 <= k < len(clips)):
             continue
-        c = fixed[i]
-        mine, theirs = int(clips[i].score), int(clips[k].score)
-        if mine >= theirs + ENUM_RIVAL_MARGIN:
-            print(f"[v2] 클립 {i} S{c['start']}~S{c['end']}: 나열 {fixed[k].get('enum_index')}편과 같은 대목이지만 "
-                  f"{mine}점 > {theirs}점 — 함께 남김", flush=True)
-        else:
-            drop.add(i)
+        c, mine, theirs = fixed[i], int(clips[i].score), int(clips[k].score)
+        if i in drop:
             print(f"[v2] 클립 {i} S{c['start']}~S{c['end']}: 나열 {fixed[k].get('enum_index')}편과 겹침"
-                  f"({mine}점 ≤ {theirs}점+{ENUM_RIVAL_MARGIN}) — 제외", flush=True)
+                  f"({mine}점 < {theirs}점+{ENUM_RIVAL_MARGIN}) — 제외", flush=True)
+            continue
+        print(f"[v2] 클립 {i} S{c['start']}~S{c['end']}: 나열 {fixed[k].get('enum_index')}편과 같은 대목이지만 "
+              f"{mine}점 > {theirs}점 — 함께 남김", flush=True)
+        # 두 편이 같은 대사를 쓰므로 둘 다 올리면 중복이다 — 후보 목록에서 바로 보이게 사유에 적어 둔다.
+        clips[i].reason = (f"{clips[i].reason} ※ 나열 {fixed[k].get('enum_index')}편과 같은 대목 — "
+                           f"둘 중 하나만 올리세요(이쪽이 {mine - theirs}점 높음)").strip()
     return [cl for i, cl in enumerate(clips) if i not in drop]

@@ -1155,3 +1155,16 @@ def test_rhetorical_question_is_a_landing_not_an_open_end():
     sents2 = sents[:3] + [S(3, 18.0, 24.0, "그러면 누가 보내셨습니까?"), S(4, 24.0, 30.0, "하나님이 보내셨습니다.")]
     cut2, log2 = verify_and_fix({"core": 2, "start": 0, "end": 3}, sents2, 15.0, 60.0, 90.0)
     assert cut2 is not None and cut2["end"] == 4, log2
+
+
+def test_enum_rival_kept_only_when_clearly_better():
+    """2026-12-29 실측(nOUez83I-qY): 그 설교에서 가장 공감 큰 연속 컷(재실행 74점)이 같은 대목을 쓴 58점짜리 '첫째'
+    나열 컷 때문에 **채점도 받기 전에** 버려졌다. 이제 같이 채점해 분명히 높을 때만 남긴다(나열 컷은 항상 남는다)."""
+    from src.sermon_cut import ENUM_RIVAL_MARGIN, enum_rival_drops
+
+    scores = [58, 35, 74, 36, 61]            # 0·1 = 나열 컷, 2~4 = 일반 컷
+    rival = {2: 0, 3: 1, 4: 1}                # 일반 컷 자리 → 겹치는 나열 컷 자리
+    assert enum_rival_drops(scores, rival) == {3}          # 74>58, 61>35는 남고 36(35+5 미만)은 빠진다
+    assert enum_rival_drops([50, 50 + ENUM_RIVAL_MARGIN - 1], {1: 0}) == {1}
+    assert enum_rival_drops([50, 50 + ENUM_RIVAL_MARGIN], {1: 0}) == set()
+    assert enum_rival_drops(scores, {}) == set()
