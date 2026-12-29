@@ -1207,3 +1207,32 @@ def test_cold_open_variant_for_regular_cuts():
     assert not cold_open_wins(base, {**base, "hook": 6, "followable": 6})  # 이해도가 떨어지면 안 된다
     base5 = {**base, "hook": 5}
     assert not cold_open_wins(base5, {**base5, "hook": 7, "retention": 2})  # 훅은 올랐지만 총점이 안 오름
+
+
+def test_title_signals_follow_10k_likes_study():
+    """2026-12-29 실측: 좋아요 1만+ 말씀 쇼츠 125개 vs 같은 채널 저조작 1,720개. 상황 호명·방법·기도·감정어·강조어·
+    사람 유형·되받아치기는 승자, 설교 제목식 명사구·탐구 질문·부제·20자 초과는 패자다. 예전 점수는 물음표와
+    '~마세요'를 통째로 감점해 실제 1만+ 제목("기도가 안될 땐 하지 마세요", "~있나요?")을 깎았다."""
+    from src.highlights import build_title_prompt, title_signal_groups, title_signal_score
+
+    # 실제 좋아요 1만+ 제목은 양수
+    for t in ("복수하고 싶은 사람이 있을 때", "기도가 안될 땐 하지 마세요", "눈을 뜨고 기도하는 성도",
+              "남들이 상처를 줘도 끄떡없는 방법", "보기만 해도 화나는 사람이 있나요?", "늘 불안한 사람에게",
+              "'하나님의 일'한다고요? 착각하지 마세요!"):
+        assert title_signal_score(t) >= 1, t
+    # 실제 저조작 결(설교 제목식 명사구·탐구 질문·부제)은 0 이하
+    for t in ("삶으로 증명하는 믿음", "하늘의 권능은 언제 임하는가", "본향을 향한 신앙인의 자세",
+              "예수님은 누구에게 능력을 주시는가?", "벼랑 끝 신앙: 하나님이 당신을 극한으로 이끄는 이유"):
+        assert title_signal_score(t) <= 0, t
+    # 한 그룹 안에서 낱말이 여러 개 걸려도 1점(감정어 둘 = 1) — 신호를 '쌓은' 긴 제목이 이기지 않게
+    assert title_signal_groups("두렵고 불안하고 걱정될 때") == ["상황 호명", "감정·고통어"]
+    # 직접 묻기·통념을 뒤집는 금지는 감점이 아니다 / 탐구 질문은 감점
+    assert title_signal_score("돈 많이 벌게 해달라고 기도하나요?") >= 2
+    assert title_signal_score("왜 기도해도 응답이 없을까?") < title_signal_score("기도해도 응답이 없을 때")
+    # 20자 초과는 감점
+    assert title_signal_score("하나님 뜻이 도무지 긴가민가할 때 확실하게 알 수 있는 방법") < title_signal_score(
+        "하나님 뜻이 긴가민가할 때 아는 방법")
+
+    p = build_title_prompt([{"index": 0, "excerpt": "대사"}])
+    for must in ("좋아요", "상황 호명", "방법·법 약속", "사람 유형 지목", "되받아치기", "설교 제목식 명사구", "꼬리를 클립마다 바꿔라"):
+        assert must in p, must
